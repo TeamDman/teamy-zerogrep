@@ -7,4 +7,5 @@ pub struct ConfigCredentialSetRequest {
     pub cache_mode: Option<CredentialCacheMode>,
     pub broker_account: Option<String>,
     pub broker_secret_ref: Option<String>,
+    pub broker_executable: Option<String>,
 }

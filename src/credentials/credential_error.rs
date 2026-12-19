@@ -5,6 +5,7 @@ pub enum CredentialError {
     NotLoggedIn,
     EnvVarMissing,
     ProviderNotAvailable,
+    IncompleteBrokerConfig(String),
     BrokerDenied(String),
     BrokerUnavailable(String),
     LeaseExpired,
@@ -21,9 +22,12 @@ impl fmt::Display for CredentialError {
                 f.write_str("Not logged in. Run auth login or zerogrep_login in this process.")
             }
             Self::EnvVarMissing => f.write_str("Set SUBQ_API_KEY before running auth login."),
-            Self::ProviderNotAvailable => f.write_str(
-                "teamy-broker integration requires the future broker feature. Select the env provider.",
-            ),
+            Self::ProviderNotAvailable => {
+                f.write_str("teamy-broker credential provider is supported on Windows only.")
+            }
+            Self::IncompleteBrokerConfig(detail) => {
+                write!(f, "Incomplete teamy-broker configuration: {detail}")
+            }
             Self::BrokerDenied(detail) if detail.is_empty() => {
                 f.write_str("Broker denied access. Check the account and secret reference.")
             }

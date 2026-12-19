@@ -22,9 +22,12 @@ pub struct ConfigCredentialSetArgs {
     /// Broker account identifier.
     #[facet(args::named)]
     pub broker_account: Option<String>,
-    /// Broker reference, never the API key.
+    /// Broker reference, never the API key (for example `op://Vault/Item/Field`).
     #[facet(args::named)]
     pub broker_secret_ref: Option<String>,
+    /// Optional explicit `teamy-broker.exe` path to enable bounded autostart.
+    #[facet(args::named)]
+    pub broker_executable: Option<String>,
 }
 
 impl ConfigCredentialSetArgs {
@@ -38,6 +41,7 @@ impl ConfigCredentialSetArgs {
             cache_mode: self.cache_mode,
             broker_account: self.broker_account,
             broker_secret_ref: self.broker_secret_ref,
+            broker_executable: self.broker_executable,
         };
         Ok(CliOutput::facet(config_credential_set(
             request,

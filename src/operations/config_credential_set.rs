@@ -18,7 +18,8 @@ pub fn config_credential_set(
         request.provider.is_some()
             || request.cache_mode.is_some()
             || request.broker_account.is_some()
-            || request.broker_secret_ref.is_some(),
+            || request.broker_secret_ref.is_some()
+            || request.broker_executable.is_some(),
         "provide at least one credential setting"
     );
     let credential = &mut config.values.credential;
@@ -33,6 +34,9 @@ pub fn config_credential_set(
     }
     if let Some(value) = request.broker_secret_ref {
         credential.broker_secret_ref = Some(value);
+    }
+    if let Some(value) = request.broker_executable {
+        credential.broker_executable = Some(value);
     }
     cancellation.bail_if_cancelled()?;
     config.save(home)?;

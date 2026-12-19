@@ -57,12 +57,12 @@ fn offline_configuration() -> eyre::Result<()> {
             "--broker-account",
             "account-marker",
             "--broker-secret-ref",
-            "reference-marker",
+            "op://SyntheticVault/SubQ/api-key",
         ],
     );
     success(home, &validate);
     let text = success(home, &show);
-    assert!(!text.contains("account-marker") && !text.contains("reference-marker"));
+    assert!(!text.contains("account-marker") && !text.contains("SyntheticVault"));
     assert_eq!(text.matches("[redacted]").count(), 2);
     assert!(text.contains("http://localhost:8888/v1") && text.contains("snap-custom"));
     assert_eq!(
@@ -76,15 +76,32 @@ fn offline_configuration() -> eyre::Result<()> {
         &["config", "model", "set", "--savant", "subq-savant-latest"],
         &["config", "endpoint", "set", "--url", "https://"],
         &["config", "credential", "set", "--broker-account", "   "],
+        &[
+            "config",
+            "credential",
+            "set",
+            "--broker-secret-ref",
+            "not-an-op-ref",
+        ],
     ] {
         assert!(!run(home, args).status.success());
         assert_eq!(fs::read_to_string(&path)?, saved);
     }
-    let denied = run(home, &["auth", "login"]);
-    assert!(!denied.status.success());
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("future broker feature"));
     success(home, &["config", "credential", "clear"]);
     assert!(!fs::read_to_string(&path)?.contains("account-marker"));
+    success(
+        home,
+        &["config", "credential", "set", "--provider", "teamy-broker"],
+    );
+    let incomplete = run(home, &["auth", "login"]);
+    assert!(!incomplete.status.success());
+    let incomplete_stderr = String::from_utf8_lossy(&incomplete.stderr);
+    assert!(
+        incomplete_stderr.contains("--broker-account")
+            || incomplete_stderr.contains("Windows only"),
+        "unexpected stderr: {incomplete_stderr}"
+    );
+    success(home, &["config", "credential", "clear"]);
     fs::write(&path, "{")?;
     assert!(!run(home, &validate).status.success());
     assert_eq!(fs::read_to_string(&path)?, "{");

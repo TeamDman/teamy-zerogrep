@@ -1226,6 +1226,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "teamy-broker-sdk"
+version = "0.1.0"
+source = "git+https://github.com/TeamDman/teamy-broker.git?rev=cadb5d4#cadb5d44e616d48aff3522e3e230b1a75abf65c2"
+dependencies = [
+ "directories-next",
+ "eyre",
+ "teamy-facet",
+ "teamy-facet-json",
+ "tokio",
+ "uuid",
+ "windows",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "teamy-cancellation"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1491,6 +1507,7 @@ dependencies = [
  "eyre",
  "open",
  "sha2",
+ "teamy-broker-sdk",
  "teamy-cancellation",
  "teamy-embed-resource",
  "teamy-facet",

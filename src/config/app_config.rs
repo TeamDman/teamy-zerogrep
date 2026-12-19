@@ -75,6 +75,7 @@ impl AppConfig {
         for (field, value) in [
             ("broker_account", &mut v.credential.broker_account),
             ("broker_secret_ref", &mut v.credential.broker_secret_ref),
+            ("broker_executable", &mut v.credential.broker_executable),
         ] {
             if let Some(raw) = value {
                 let trimmed = raw.trim();
@@ -82,8 +83,28 @@ impl AppConfig {
                     !trimmed.is_empty(),
                     "{field} must not be blank (use `config credential clear` to remove it)"
                 );
+                ensure!(
+                    !trimmed.chars().any(char::is_control),
+                    "{field} must not contain control characters"
+                );
                 *raw = trimmed.to_owned();
             }
+        }
+        if let Some(account) = &v.credential.broker_account {
+            ensure!(
+                !account.starts_with('-'),
+                "broker_account must not start with '-'"
+            );
+        }
+        if let Some(secret_ref) = &v.credential.broker_secret_ref {
+            ensure!(
+                secret_ref.strip_prefix("op://").is_some_and(|rest| rest
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .count()
+                    >= 3),
+                "broker_secret_ref must be an explicit op://Vault/Item/Field reference"
+            );
         }
         Ok(())
     }

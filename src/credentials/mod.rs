@@ -8,6 +8,10 @@ mod subq_credential_provider;
 pub use subq_credential_provider::*;
 mod env_subq_credential_provider;
 pub use env_subq_credential_provider::*;
+#[cfg(windows)]
+mod teamy_broker_credential_provider;
+#[cfg(windows)]
+pub use teamy_broker_credential_provider::*;
 mod auth_status_report;
 pub use auth_status_report::*;
 mod auth_session;
