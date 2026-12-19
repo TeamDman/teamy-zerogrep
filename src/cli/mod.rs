@@ -1,4 +1,6 @@
+pub mod auth;
 pub mod cache;
+pub mod config;
 pub mod facet_shape;
 pub mod global_args;
 pub mod home;
@@ -8,6 +10,7 @@ use crate::cli::cache::CacheArgs;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::home::HomeArgs;
 use crate::cli::output::CliOutput;
+use crate::paths::AppHome;
 use arbitrary::Arbitrary;
 use eyre::Context;
 use facet::Facet;
@@ -21,7 +24,7 @@ use teamy_cancellation::CancellationScope;
 /// - `TEAMY_ZEROGREP_HOME_DIR` overrides the resolved application home directory.
 /// - `TEAMY_ZEROGREP_CACHE_DIR` overrides the resolved cache directory.
 /// - `SUBQ_API_KEY` supplies a SubQ API key when using the environment credential provider.
-#[derive(Facet, Arbitrary, Debug)]
+#[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct Cli {
     /// Global arguments (`debug`, `log_filter`, `log_file`, `stop_after`, `output_format`).
     #[facet(flatten)]
@@ -46,11 +49,9 @@ impl Cli {
             .enable_all()
             .build()
             .wrap_err("Failed to build tokio runtime")?;
-        runtime.block_on(
-            cancellation.cancellable_scope(|cancellation| async move {
-                self.command.invoke(&cancellation)
-            }),
-        )
+        runtime.block_on(cancellation.cancellable_scope(|cancellation| async move {
+            self.command.invoke(&cancellation).await
+        }))
     }
 }
 
@@ -58,6 +59,10 @@ impl Cli {
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 #[repr(u8)]
 pub enum Command {
+    /// Configure SubQ offline.
+    Config(config::ConfigArgs),
+    /// Manage process-local credentials.
+    Auth(auth::AuthArgs),
     /// Cache-related commands.
     Cache(CacheArgs),
     /// Home-related commands.
@@ -68,8 +73,10 @@ impl Command {
     /// # Errors
     ///
     /// This function will return an error if the subcommand fails.
-    pub fn invoke(self, _cancellation: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub async fn invoke(self, cancellation: &CancellationScope) -> eyre::Result<CliOutput> {
         match self {
+            Command::Config(args) => args.invoke(&AppHome::resolve()?, cancellation),
+            Command::Auth(args) => args.invoke(&AppHome::resolve()?, cancellation).await,
             Command::Cache(args) => args.invoke(),
             Command::Home(args) => args.invoke(),
         }

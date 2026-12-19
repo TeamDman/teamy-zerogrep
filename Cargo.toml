@@ -30,6 +30,13 @@ facet-json = { package = "teamy-facet-json", version = "=0.50.0-rc.13" }
 facet-pretty = { package = "teamy-facet-pretty", version = "=0.50.0-rc.9" }
 figue = { package = "teamy-figue", version = "=6.0.0-rc.10", features = ["arbitrary"] }
 open = "5"
+zeroize = "1.8"
+dunce = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [

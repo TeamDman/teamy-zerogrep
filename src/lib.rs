@@ -1,5 +1,9 @@
 pub mod cli;
+pub mod config;
+pub mod credentials;
+pub mod domain;
 pub mod logging_init;
+pub mod operations;
 pub mod paths;
 #[cfg(windows)]
 mod windows_startup;

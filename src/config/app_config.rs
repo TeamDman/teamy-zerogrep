@@ -1,0 +1,232 @@
+use super::AppConfigV1;
+use super::AppConfigVersionPreflight;
+use super::RedactedAppConfig;
+use crate::domain::ModelId;
+use crate::domain::TokenBudget;
+use crate::paths::AppHome;
+use eyre::Context;
+use eyre::ensure;
+use std::fs;
+use std::io::ErrorKind;
+use std::io::Write;
+use std::net::Ipv6Addr;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AppConfig {
+    pub values: AppConfigV1,
+}
+
+impl AppConfig {
+    #[must_use]
+    pub fn path(home: &AppHome) -> PathBuf {
+        home.file_path("config.json")
+    }
+
+    /// # Errors
+    /// Fails on inaccessible, malformed or unsupported configuration.
+    pub fn load(home: &AppHome) -> eyre::Result<Self> {
+        Ok(Self::load_with_source(home)?.0)
+    }
+    pub(crate) fn load_with_source(home: &AppHome) -> eyre::Result<(Self, &'static str)> {
+        let path = Self::path(home);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Self::default(), "default")),
+            Err(e) => return Err(e).wrap_err_with(|| format!("cannot read {}", path.display())),
+        };
+        let header: AppConfigVersionPreflight =
+            facet_json::from_slice(&bytes).wrap_err("invalid config.json schema header")?;
+        ensure!(
+            header.schema_version == 1,
+            "unsupported config.json schema_version {} (expected 1)",
+            header.schema_version
+        );
+        let mut config = Self {
+            values: facet_json::from_slice(&bytes).wrap_err("invalid config.json v1")?,
+        };
+        config.validate()?;
+        Ok((config, "file"))
+    }
+
+    fn validate(&mut self) -> eyre::Result<()> {
+        let v = &mut self.values;
+        ensure!(
+            v.schema_version == 1,
+            "unsupported schema_version {}",
+            v.schema_version
+        );
+        Self::validate_endpoint(&v.subq_base_url)?;
+        v.savant_model = ModelId::new(&v.savant_model)
+            .wrap_err("invalid savant_model")?
+            .as_str()
+            .into();
+        v.snap_model = ModelId::new(&v.snap_model)
+            .wrap_err("invalid snap_model")?
+            .as_str()
+            .into();
+        TokenBudget::new(v.max_context_tokens)?;
+        ensure!(
+            v.request_timeout_secs > 0,
+            "request_timeout_secs must be positive"
+        );
+        ensure!(v.max_input_tpm > 0, "max_input_tpm must be positive");
+        for (field, value) in [
+            ("broker_account", &mut v.credential.broker_account),
+            ("broker_secret_ref", &mut v.credential.broker_secret_ref),
+        ] {
+            if let Some(raw) = value {
+                let trimmed = raw.trim();
+                ensure!(
+                    !trimmed.is_empty(),
+                    "{field} must not be blank (use `config credential clear` to remove it)"
+                );
+                *raw = trimmed.to_owned();
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_endpoint(url: &str) -> eyre::Result<()> {
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .ok_or_else(|| eyre::eyre!("endpoint must start with http:// or https://"))?;
+        ensure!(
+            !url.chars().any(|c| c.is_whitespace() || c.is_control())
+                && !url.contains(['\\', '?', '#']),
+            "invalid endpoint URL"
+        );
+        let host = rest.split('/').next().unwrap_or_default();
+        let port = if let Some(ip) = host.strip_prefix('[') {
+            let (addr, suffix) = ip
+                .split_once(']')
+                .ok_or_else(|| eyre::eyre!("unterminated IPv6 host"))?;
+            addr.parse::<Ipv6Addr>().wrap_err("invalid IPv6 host")?;
+            suffix
+        } else {
+            let end = host.find(':').unwrap_or(host.len());
+            let (name, suffix) = host.split_at(end);
+            ensure!(
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
+                "endpoint requires a host without credentials"
+            );
+            suffix
+        };
+        if !port.is_empty() {
+            port.strip_prefix(':')
+                .ok_or_else(|| eyre::eyre!("invalid host suffix"))?
+                .parse::<u16>()
+                .wrap_err("invalid endpoint port")?;
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Fails if validation, encoding, writing or atomic replacement fails.
+    pub fn save(&self, home: &AppHome) -> eyre::Result<()> {
+        let mut config = self.clone();
+        config.validate()?;
+        let mut json =
+            facet_json::to_string_pretty(&config.values).wrap_err("cannot encode config.json")?;
+        json.push('\n');
+        home.ensure_dir()?;
+        let tmp = home.file_path(&format!("config-{}.tmp", Uuid::new_v4()));
+        let mut file = fs::File::create_new(&tmp).wrap_err("cannot create temporary config")?;
+        let result = (move || {
+            file.write_all(json.as_bytes())?;
+            file.sync_all()
+        })();
+        let result = result.and_then(|()| fs::rename(&tmp, Self::path(home)));
+        if result.is_err()
+            && let Err(error) = fs::remove_file(&tmp)
+        {
+            tracing::warn!(%error, path = %tmp.display(), "temporary config cleanup failed");
+        }
+        result.wrap_err("cannot replace config.json")
+    }
+
+    #[must_use]
+    pub fn redacted(&self) -> RedactedAppConfig {
+        let mut values = self.values.clone();
+        for value in [
+            &mut values.credential.broker_account,
+            &mut values.credential.broker_secret_ref,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *value = "[redacted]".into();
+        }
+        RedactedAppConfig { values }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn isolated_replacement() -> eyre::Result<()> {
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        let first = AppHome(a.path().into());
+        let second = AppHome(b.path().into());
+        let mut cfg = AppConfig::load(&first)?;
+        cfg.save(&first)?;
+        cfg.values.snap_model = "custom".into();
+        cfg.save(&second)?;
+        cfg.values.snap_model = "other".into();
+        cfg.save(&first)?;
+        assert_eq!(AppConfig::load(&first)?, cfg);
+        assert_eq!(AppConfig::load(&second)?.values.snap_model, "custom");
+        assert_eq!(fs::read_dir(a.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_replacement_removes_temporary_file() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome(dir.path().into());
+        fs::create_dir(AppConfig::path(&home))?;
+        let error = AppConfig::default().save(&home).unwrap_err();
+        assert!(error.to_string().contains("replace config.json"));
+        assert!(AppConfig::path(&home).is_dir());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_limits_are_rejected_before_writing() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome(dir.path().into());
+        for (timeout, tpm, tokens) in [(0, 1, 1), (1, 0, 1), (1, 1, 0), (1, 1, 3_350_001)] {
+            let mut cfg = AppConfig::default();
+            cfg.values.request_timeout_secs = timeout;
+            cfg.values.max_input_tpm = tpm;
+            cfg.values.max_context_tokens = tokens;
+            let _ = cfg.save(&home).unwrap_err();
+            assert!(!AppConfig::path(&home).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preflight() -> eyre::Result<()> {
+        let d = tempfile::tempdir()?;
+        let home = AppHome(d.path().into());
+        fs::write(AppConfig::path(&home), r#"{"schema_version":99}"#)?;
+        assert!(
+            AppConfig::load(&home)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported config.json schema_version 99")
+        );
+        fs::write(AppConfig::path(&home), "{")?;
+        let _ = AppConfig::load(&home).unwrap_err();
+        Ok(())
+    }
+}
