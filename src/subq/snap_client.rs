@@ -154,7 +154,7 @@ impl SnapClient {
             let (input_tokens, output_tokens) = SnapResponse::usage(&data)?;
             if let Some(ledger) = ledger {
                 ledger
-                    .record(&SnapLedgerEntry {
+                    .record_async(SnapLedgerEntry {
                         event: "snap".into(),
                         model: field(&data, "model")
                             .and_then(string)
@@ -168,6 +168,7 @@ impl SnapClient {
                         cost_usd: snap_cost_usd(input_tokens, output_tokens),
                         attempts,
                     })
+                    .await
                     .map_err(io::Error::other)?;
             }
             result.add_batch(

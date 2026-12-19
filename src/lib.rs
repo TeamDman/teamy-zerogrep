@@ -2,12 +2,14 @@ pub mod cli;
 pub mod config;
 pub mod credentials;
 pub mod domain;
+pub mod index;
 pub mod logging_init;
 pub mod operations;
 pub mod packer;
 pub mod paths;
 pub mod session;
 pub mod subq;
+pub mod verify;
 #[cfg(windows)]
 mod windows_startup;
 

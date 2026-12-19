@@ -1,0 +1,318 @@
+use super::CallUsage;
+use super::OmniscientBrief;
+use super::SnapSweeper;
+use super::VerifiedFinding;
+use super::analysis_target::require_auth;
+use super::analysis_target::resolve;
+use super::analysis_target::roots;
+use super::focus_pack::FocusPack;
+use super::primitive::Primitive;
+use super::raw_brief::RawBrief;
+use super::snap_sweeper::ranked;
+use super::working_diff::working_diff;
+use crate::domain::CommandBudget;
+use crate::domain::ReasoningEffort;
+use crate::domain::RootSet;
+use crate::domain::SessionTarget;
+use crate::index::RepoView;
+use crate::packer::DEFAULT_MAX_DATA_FILE_BYTES;
+use crate::packer::PackBudgetError;
+use crate::session::Ledger;
+use crate::session::RepoRamSession;
+use crate::session::SessionStore;
+use crate::subq::SavantRequest;
+use crate::subq::SavantResult;
+use crate::subq::SubqError;
+use crate::subq::SubqRuntime;
+use crate::verify::Adjudicator;
+use crate::verify::GroundingVerifier;
+use facet_value::Value;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+use std::time::Instant;
+use teamy_cancellation::CancellationScope;
+use tokio::task::spawn_blocking;
+
+pub(super) async fn run(
+    primitive: Primitive,
+    mut task: String,
+    effort: ReasoningEffort,
+    target: SessionTarget,
+    state_dir: Option<PathBuf>,
+    runtime: &SubqRuntime,
+    c: &CancellationScope,
+) -> eyre::Result<OmniscientBrief> {
+    require_auth(runtime, c).await?;
+    let start = Instant::now();
+    let timer = CommandBudget::new(
+        primitive.name(),
+        Duration::from_secs(if primitive == Primitive::Brief {
+            90
+        } else {
+            120
+        }),
+    );
+    if matches!(primitive, Primitive::Blast | Primitive::Invariants) && task.trim().is_empty() {
+        let roots = roots(target.clone(), state_dir.clone(), runtime, c).await?;
+        let scope = c.clone();
+        task = spawn_blocking(move || working_diff(&roots, &scope))
+            .await??
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "(no working-tree diff found)".into());
+    }
+    let query = primitive.query(&task);
+    let cache_home = runtime.cache_home.clone();
+    let max_tokens = runtime.max_context_tokens.clone();
+    let scope = c.clone();
+    let requested = target.clone();
+    let state = state_dir.clone();
+    let session = spawn_blocking(move || -> eyre::Result<_> {
+        let store = SessionStore::new(&cache_home, state.as_deref())?;
+        let session = store.resolve_current(requested, max_tokens, &scope)?;
+        let ledger = store.ledger(&session.state.session_id);
+        Ok((session, ledger))
+    })
+    .await?;
+    let mut request = SavantRequest {
+        response_format: Some(primitive.format()?),
+        reasoning_effort: effort,
+        tag: Some(primitive.name().into()),
+        ..Default::default()
+    };
+    let mut cache = BTreeMap::new();
+    let mut sweep_cost = 0.0;
+    let (session, roots, ledger) = match session {
+        Ok((session, ledger)) => {
+            let roots = session.state.config.roots.clone();
+            request.messages = session.build_messages(&query);
+            request.prompt_cache_key = Some(session.prompt_cache_key().as_str().to_owned());
+            cache = cache_summary(&session);
+            (Some(session), roots, ledger)
+        }
+        Err(err) if err.is::<PackBudgetError>() => {
+            let (roots, ledger) = resolve(target, state_dir, runtime, c).await?;
+            let (pack, cost) = focused(&task, roots.clone(), runtime, &ledger, c).await?;
+            sweep_cost = cost;
+            request.messages = pack.messages(&query);
+            request.tag = Some(format!("{}:fallback", primitive.name()));
+            cache.insert("mode".into(), Value::from("focus_pack_fallback"));
+            cache.insert("reason".into(), Value::from(err.to_string()));
+            (None, roots, ledger)
+        }
+        Err(err) => return Err(err),
+    };
+    let result = runtime.savant.complete(request, Some(&ledger), c).await?;
+    let mut usage = CallUsage::from(&result);
+    let answer = assemble(primitive, task, result, roots, &ledger, runtime, c).await;
+    usage.cost_usd += sweep_cost
+        + answer
+            .as_ref()
+            .map_or(0.0, |b| b.adjudication.snap_cost_usd);
+    if let Some(mut session) = session {
+        let totals = &mut session.state.stats;
+        totals.calls += 1;
+        totals.prompt_tokens += usage.prompt_tokens;
+        totals.cached_tokens += usage.cached_tokens;
+        totals.completion_tokens += usage.completion_tokens;
+        totals.cost_usd += usage.cost_usd;
+        spawn_blocking(move || session.save()).await??;
+    }
+    let mut brief = answer?;
+    usage.latency_s = start.elapsed().as_secs_f64();
+    brief.usage = usage;
+    brief.cache = cache;
+    timer.finish();
+    Ok(brief)
+}
+
+fn cache_summary(session: &RepoRamSession) -> BTreeMap<String, Value> {
+    let status = session.status();
+    BTreeMap::from([
+        (
+            "base_sha256".into(),
+            Value::from(status.base_sha256.as_str()),
+        ),
+        (
+            "prefix_sha256".into(),
+            Value::from(status.prefix_sha256.as_str()),
+        ),
+        ("delta_rev".into(), Value::from(status.delta_count as u64)),
+        (
+            "delta_tokens".into(),
+            Value::from(status.delta_tokens as u64),
+        ),
+        (
+            "needs_compaction".into(),
+            Value::from(status.needs_compaction),
+        ),
+    ])
+}
+
+async fn focused(
+    task: &str,
+    roots: RootSet,
+    runtime: &SubqRuntime,
+    ledger: &Ledger,
+    c: &CancellationScope,
+) -> eyre::Result<(FocusPack, f64)> {
+    let scope = c.clone();
+    let view = spawn_blocking(move || RepoView::scan(&roots, DEFAULT_MAX_DATA_FILE_BYTES, &scope))
+        .await??;
+    let (scores, usage) = SnapSweeper::new(&runtime.snap)
+        .rank_files(
+            task,
+            &view.outlines,
+            "Does someone have to read or change this file to carry out the task in state.task?",
+            "Yes - it holds code, tests, docs or config the task directly depends on",
+            "No - unrelated or only tangentially related",
+            "fallback_sweep",
+            Some(ledger),
+            c,
+        )
+        .await?;
+    let budget = (runtime.max_context_tokens.get() as usize).min(1_200_000);
+    let pack =
+        spawn_blocking(move || FocusPack::with_budget(&view, &ranked(&scores), budget, 80)).await?;
+    Ok((pack, usage.cost_usd))
+}
+
+async fn assemble(
+    primitive: Primitive,
+    task: String,
+    result: SavantResult,
+    roots: RootSet,
+    ledger: &Ledger,
+    runtime: &SubqRuntime,
+    c: &CancellationScope,
+) -> eyre::Result<OmniscientBrief> {
+    let scope = c.clone();
+    let mut brief =
+        spawn_blocking(move || ground(primitive, task, result, roots, &scope)).await??;
+    if brief.abstained {
+        return Ok(brief);
+    }
+    if primitive == Primitive::Invariants
+        && brief.findings.is_empty()
+        && brief.grounding.total_raw == 0
+        && !brief.summary.is_empty()
+    {
+        brief.adjudication.note = "no invariant violations reported".into();
+        return Ok(brief);
+    }
+    let had_findings = !brief.findings.is_empty();
+    let outcome = Adjudicator::default()
+        .adjudicate_findings(
+            &brief.task,
+            brief.findings,
+            primitive.name(),
+            primitive == Primitive::Invariants,
+            Some(&runtime.snap),
+            Some(ledger),
+            c,
+        )
+        .await?;
+    brief.findings = outcome.kept;
+    brief.adjudication = outcome.info;
+    if outcome.abstain || (had_findings && brief.findings.is_empty()) {
+        brief.abstained = true;
+        brief.abstain_reason = if outcome.abstain_reason.is_empty() {
+            "no finding survived Snap adjudication".into()
+        } else {
+            outcome.abstain_reason
+        };
+    } else if !had_findings && brief.summary.is_empty() {
+        brief.abstained = true;
+        brief.abstain_reason = "no grounded findings".into();
+    }
+    Ok(brief)
+}
+
+pub(super) fn ground(
+    primitive: Primitive,
+    task: String,
+    result: SavantResult,
+    roots: RootSet,
+    c: &CancellationScope,
+) -> eyre::Result<OmniscientBrief> {
+    c.bail_if_cancelled()?;
+    let parsed = result
+        .parsed
+        .ok_or_else(|| SubqError::Parse("missing structured answer".into()))?;
+    let raw: RawBrief =
+        facet_value::from_value(parsed).map_err(|err| SubqError::Parse(err.to_string()))?;
+    let mut brief = OmniscientBrief {
+        primitive: primitive.name().into(),
+        task,
+        abstained: raw.abstain,
+        abstain_reason: raw.abstain_reason,
+        summary: raw.summary,
+        risk_level: raw.risk_level,
+        verdict: raw.verdict,
+        plan_steps: raw.plan_steps,
+        ..Default::default()
+    };
+    let mut verifier = GroundingVerifier::new(roots);
+    let total = verifier.max_snippet_tokens;
+    let reserved = |kind: &str| matches!(kind, "preserve" | "test" | "invariant");
+    let reserve = raw.findings.iter().any(|f| reserved(&f.kind));
+    for finding in raw.findings {
+        c.bail_if_cancelled()?;
+        verifier.max_snippet_tokens = if reserve && !reserved(&finding.kind) {
+            (total * 3 / 4).max(1000)
+        } else {
+            total
+        };
+        let g = verifier.verify_all(&finding.citations, true);
+        brief.grounding.add(&g.stats);
+        brief.quarantined.extend(g.stripped);
+        let mut commits = Vec::new();
+        if primitive != Primitive::Verify {
+            for hash in finding.commits.iter().filter(|s| !s.trim().is_empty()) {
+                c.bail_if_cancelled()?;
+                brief.grounding.commits_raw += 1;
+                if let Some(full) = verifier.verify_commit(hash) {
+                    brief.grounding.commits_verified += 1;
+                    commits.push(full.chars().take(12).collect());
+                } else {
+                    brief.grounding.commits_stripped += 1;
+                }
+            }
+        }
+        if g.verified.is_empty()
+            && commits.is_empty()
+            && !(primitive == Primitive::Verify && finding.kind == "ok")
+        {
+            continue;
+        }
+        brief.findings.push(VerifiedFinding {
+            kind: finding.kind,
+            claim: finding.claim,
+            detail: finding.detail,
+            citations: g.verified,
+            commits,
+            status: finding.status,
+            invariant: finding.invariant,
+            likely_breaks: finding.likely_breaks,
+            ..Default::default()
+        });
+    }
+    brief.grounding.finalize();
+    if primitive == Primitive::Brief {
+        let symbols = brief
+            .citations()
+            .filter(|c| !c.symbol.is_empty())
+            .map(|c| c.symbol.clone())
+            .collect::<Vec<_>>();
+        let files = brief
+            .citations()
+            .filter(|c| !c.file.starts_with("tests/"))
+            .map(|c| c.file.clone())
+            .collect::<Vec<_>>();
+        brief.related_tests = verifier.related_tests(&symbols, &files, 10);
+    } else {
+        brief.related_tests = raw.recommended_tests.into_iter().take(12).collect();
+    }
+    c.bail_if_cancelled()?;
+    Ok(brief)
+}

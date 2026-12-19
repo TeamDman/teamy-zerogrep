@@ -3,7 +3,8 @@ use super::RootSet;
 use super::SessionId;
 
 /// Explicit session target: either a named/persisted session ID or a validated ad-hoc root set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, facet::Facet)]
+#[repr(u8)]
 pub enum SessionTarget {
     Named(SessionId),
     AdHoc(RootSet),

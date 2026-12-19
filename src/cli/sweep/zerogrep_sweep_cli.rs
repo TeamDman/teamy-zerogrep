@@ -1,0 +1,53 @@
+use crate::cli::analysis_args;
+use crate::cli::analysis_args::AnalysisArgs;
+use crate::cli::auth_helper;
+use crate::cli::output::CliOutput;
+use crate::domain::ReasoningEffort;
+use crate::operations::SweepRequest;
+use crate::operations::sweep;
+use arbitrary::Arbitrary;
+use facet::Facet;
+use figue as args;
+use teamy_cancellation::CancellationScope;
+
+/// Check every function under a path against a rule.
+#[derive(Facet, Arbitrary, Debug, PartialEq)]
+#[facet(rename_all = "kebab-case")]
+pub struct SweepArgs {
+    /// Rule to analyze. Alternatively pass it as a positional argument.
+    #[facet(args::named)]
+    pub rule: Option<String>,
+    /// Positional rule.
+    #[facet(args::positional)]
+    pub input: Option<String>,
+    /// Limit the search to this snapshot path prefix.
+    #[facet(args::named)]
+    pub under: Option<String>,
+    /// Confirm flagged functions with Savant.
+    #[facet(args::named, default)]
+    pub confirm: bool,
+    /// Savant reasoning effort (low, high, max). Defaults to low.
+    #[facet(args::named)]
+    pub effort: Option<ReasoningEffort>,
+    #[facet(flatten, default)]
+    pub target: AnalysisArgs,
+    /// Log in through the configured provider for this invocation.
+    #[facet(args::named, default)]
+    pub login: bool,
+}
+
+impl SweepArgs {
+    pub(crate) async fn invoke(self, c: &CancellationScope) -> eyre::Result<CliOutput> {
+        let (target, state_dir) = self.target.resolve().await?;
+        let request = SweepRequest {
+            target,
+            state_dir,
+            rule: analysis_args::input("rule", self.rule, self.input)?,
+            under: self.under,
+            confirm: self.confirm,
+            effort: self.effort.unwrap_or(ReasoningEffort::Low),
+        };
+        let runtime = auth_helper::runtime(self.login, c).await?;
+        Ok(CliOutput::facet(sweep(request, &runtime, c).await?))
+    }
+}

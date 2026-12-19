@@ -1,5 +1,11 @@
+#[path = "subq_clients/adjudication.rs"]
+mod adjudication;
+#[path = "subq_clients/analysis.rs"]
+mod analysis;
 #[path = "subq_clients/limits.rs"]
 mod limits;
+#[path = "subq_clients/locate.rs"]
+mod locate;
 #[path = "subq_clients/operations.rs"]
 mod operations;
 #[path = "subq_clients/savant.rs"]

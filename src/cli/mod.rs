@@ -1,5 +1,10 @@
+mod analysis_args;
+pub mod archaeology;
+pub mod ask;
 pub mod auth;
 mod auth_helper;
+pub mod blast;
+pub mod brief;
 pub mod cache;
 pub mod calibrate;
 pub mod config;
@@ -7,10 +12,15 @@ pub mod doctor;
 pub mod facet_shape;
 pub mod global_args;
 pub mod home;
+pub mod invariants;
+pub mod locate;
 pub mod output;
 pub mod pack;
 mod roots;
+pub mod route;
 pub mod session;
+pub mod sweep;
+pub mod verify;
 pub mod warm;
 
 use crate::cli::cache::CacheArgs;
@@ -66,6 +76,24 @@ impl Cli {
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 #[repr(u8)]
 pub enum Command {
+    /// Find the files a change requires and optionally hydrate their source.
+    Locate(locate::LocateArgs),
+    /// Check every function under a path against a rule.
+    Sweep(sweep::SweepArgs),
+    /// Compile a grounded edit plan with source snippets and related tests.
+    Brief(brief::BriefArgs),
+    /// Review a supplied diff or live changes against a task.
+    Verify(verify::VerifyArgs),
+    /// Trace the downstream impact of a plan or live changes.
+    Blast(blast::BlastArgs),
+    /// Check a plan or live changes against repository conventions.
+    Invariants(invariants::InvariantsArgs),
+    /// Explain why code exists using repository history and current source.
+    Archaeology(archaeology::ArchaeologyArgs),
+    /// Select a local or SubQ tool for a query.
+    Route(route::RouteArgs),
+    /// Route a query and run the selected tool.
+    Ask(ask::AskArgs),
     /// Build an offline canonical snapshot.
     Pack(pack::PackArgs),
     /// Send a repository snapshot and current deltas to Savant to warm the prompt cache.
@@ -92,6 +120,15 @@ impl Command {
     /// This function will return an error if the subcommand fails.
     pub async fn invoke(self, cancellation: &CancellationScope) -> eyre::Result<CliOutput> {
         match self {
+            Self::Locate(a) => a.invoke(cancellation).await,
+            Self::Sweep(a) => a.invoke(cancellation).await,
+            Self::Brief(a) => a.invoke(cancellation).await,
+            Self::Verify(a) => a.invoke(cancellation).await,
+            Self::Blast(a) => a.invoke(cancellation).await,
+            Self::Invariants(a) => a.invoke(cancellation).await,
+            Self::Archaeology(a) => a.invoke(cancellation).await,
+            Self::Route(a) => a.invoke(cancellation).await,
+            Self::Ask(a) => a.invoke(cancellation).await,
             Self::Pack(a) => a.invoke(cancellation),
             Self::Warm(a) => a.invoke(cancellation).await,
             Self::Calibrate(a) => a.invoke(cancellation).await,

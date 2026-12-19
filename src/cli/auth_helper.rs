@@ -10,15 +10,20 @@ use crate::subq::SubqRuntime;
 use std::env;
 use std::sync::Arc;
 use teamy_cancellation::CancellationScope;
+use tokio::task::spawn_blocking;
 
 pub(super) async fn runtime(
     login: bool,
     cancellation: &CancellationScope,
 ) -> eyre::Result<SubqRuntime> {
     cancellation.bail_if_cancelled()?;
-    let home = AppHome::resolve()?;
-    let cache = CacheHome::resolve()?;
-    let config = AppConfig::load(&home)?;
+    let (home, cache, config) = spawn_blocking(|| -> eyre::Result<_> {
+        let home = AppHome::resolve()?;
+        let cache = CacheHome::resolve()?;
+        let config = AppConfig::load(&home)?;
+        Ok((home, cache, config))
+    })
+    .await??;
     let auth = Arc::new(AuthSessionStore::default());
     if login {
         auth_login(AuthLoginRequest, &home, &auth, cancellation).await?;
@@ -33,5 +38,5 @@ pub(super) async fn runtime(
         )
         .await?;
     }
-    SubqRuntime::from_config(&config, &cache, auth)
+    spawn_blocking(move || SubqRuntime::from_config(&config, &cache, auth)).await?
 }

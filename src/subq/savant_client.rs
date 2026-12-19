@@ -203,7 +203,8 @@ impl SavantClient {
         let result = result?;
         if let Some(ledger) = ledger {
             ledger
-                .record(&SavantLedgerEntry::new(request, &result, waited))
+                .record_async(SavantLedgerEntry::new(request, &result, waited))
+                .await
                 .map_err(io::Error::other)?;
         }
         Ok(result)

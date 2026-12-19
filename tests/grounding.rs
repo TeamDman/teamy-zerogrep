@@ -1,0 +1,322 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use teamy_cancellation::CancellationToken;
+use teamy_zerogrep::domain::NamedRoot;
+use teamy_zerogrep::domain::RootRole;
+use teamy_zerogrep::domain::RootSet;
+use teamy_zerogrep::verify::Citation;
+use teamy_zerogrep::verify::CitationStatus;
+use teamy_zerogrep::verify::GroundingVerifier;
+use teamy_zerogrep::verify::extract_literal;
+use teamy_zerogrep::verify::extract_pattern;
+use teamy_zerogrep::verify::local_rg;
+
+fn roots(dir: &Path, names: &[&str]) -> eyre::Result<RootSet> {
+    let mut roots = Vec::new();
+    for &name in names {
+        let path = dir.join(name);
+        fs::create_dir_all(&path)?;
+        let role = if name == "dep" {
+            RootRole::Dependency
+        } else {
+            RootRole::Peer
+        };
+        let mut root = NamedRoot::parse_cli_spec(&format!("{name}={}", path.display()), role)?;
+        if names.len() == 1 {
+            root.snapshot_prefix.clear();
+        }
+        roots.push(root);
+    }
+    RootSet::new(roots)
+}
+
+fn citation(path: &str, line: usize, quote: &str, symbol: &str) -> Citation {
+    Citation {
+        file: path.into(),
+        start_line: line,
+        end_line: line,
+        quote: quote.into(),
+        symbol: symbol.into(),
+        why: String::new(),
+    }
+}
+
+#[test]
+fn multiline_quotes_symbols_and_live_edits() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut verifier = GroundingVerifier::new(roots(dir.path(), &["core"])?);
+    let path = dir.path().join("core/app.py");
+    let text = "MAX_ITEMS = 31\nclass Router:\n    def dispatch(self):\n\n        data   = None\n        return data or MAX_ITEMS\n";
+    fs::write(&path, text)?;
+    let quote = "3| def dispatch(self):\r\n4| ...\r\n5| data = None\n6| return data";
+    let exact = citation("app.py", 3, quote, "app.Router.dispatch()");
+    let nearby = citation("./app.py", 28, "def dispatch", "Router.dispatch");
+    let missing = [
+        citation("app.py", 3, "def imaginary", ""),
+        citation("app.py", 3, "def dispatch", "Wrong.dispatch"),
+        citation("app.py", 3, "def dispatch", "unknown"),
+        citation("missing.py", 1, "", ""),
+        citation("app.py", usize::MAX, "", ""),
+    ];
+    let result = verifier.verify_all(&[vec![exact, nearby], missing.to_vec()].concat(), true);
+    assert_eq!(
+        (
+            result.stats.exact,
+            result.stats.shifted,
+            result.stats.stripped
+        ),
+        (1, 1, 5)
+    );
+    assert_eq!(result.stripped.len(), 5);
+    assert!(
+        result
+            .stripped
+            .iter()
+            .all(|v| v.status == CitationStatus::Ungrounded && v.snippet.is_none())
+    );
+    assert!((result.stats.grounding_rate - 0.2857).abs() < f64::EPSILON);
+    let hit = &result.verified[0];
+    assert_eq!((hit.start_line, hit.end_line), (3, 6));
+    assert_eq!(hit.status, CitationStatus::Exact);
+    assert_eq!(facet_json::to_string(&hit.status)?, r#""EXACT""#);
+    let moved = &result.verified[1];
+    assert_eq!((moved.start_line, moved.original_start), (3, 28));
+    assert_eq!(moved.status, CitationStatus::Shifted);
+    let symbol = verifier.verify(&citation("app.py", 1, "", "Router.dispatch"));
+    assert_eq!(symbol.evidence, "symbol");
+    assert_eq!(symbol.start_line, 3);
+    for name in ["MAX_ITEMS", "Router"] {
+        assert_eq!(
+            verifier.verify(&citation("app.py", 1, "", name)).evidence,
+            "symbol"
+        );
+    }
+    fs::write(&path, format!("{}{text}", "\n".repeat(80)))?;
+    let far = citation("app.py", 3, "def dispatch(self):", "");
+    let moved = verifier.verify(&far);
+    assert_eq!(
+        (moved.status, moved.start_line),
+        (CitationStatus::Shifted, 83)
+    );
+    let short = verifier.verify(&citation("app.py", 3, "dispatch", ""));
+    assert_eq!(short.status, CitationStatus::Ungrounded);
+    fs::write(&path, format!("{}{text}{text}", "\n".repeat(80)))?;
+    assert_eq!(verifier.verify(&far).status, CitationStatus::Ungrounded);
+    Ok(())
+}
+
+#[test]
+fn aliases_git_paths_and_containment() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let verifier = GroundingVerifier::new(roots(dir.path(), &["peerA", "peerB", "dep"])?);
+    for name in ["peerA", "peerB", "dep"] {
+        let path = format!("{name}/lib.rs");
+        fs::write(dir.path().join(&path), format!("fn {name}() {{}}"))?;
+        let v = verifier.verify(&citation(&path, 1, &format!("fn {name}"), name));
+        assert_eq!(v.status, CitationStatus::Exact);
+        assert_eq!(v.resolved_path, path);
+    }
+    fs::write(dir.path().join("dep/unique.rs"), "fn unique() {}")?;
+    fs::create_dir(dir.path().join("peerB/a"))?;
+    fs::write(dir.path().join("peerB/a/lib.rs"), "fn literal() {}")?;
+    for (path, expected) in [
+        ("a/lib.rs", "peerB/a/lib.rs"),
+        ("a/peerA/lib.rs", "peerA/lib.rs"),
+        ("b/peerB/lib.rs", "peerB/lib.rs"),
+        ("unique.rs", "dep/unique.rs"),
+        ("`.\\dep\\unique.rs:1-2`", "dep/unique.rs"),
+    ] {
+        assert_eq!(verifier.resolve(path).unwrap().1, expected);
+    }
+    for name in ["outside.rs", "dep/id_rsa", "peerA/.env", "peerB/key.pem"] {
+        fs::write(dir.path().join(name), "fn private() {}")?;
+    }
+    for path in [
+        "../outside.rs",
+        "peerA/../outside.rs",
+        "peerB/../peerA/lib.rs",
+        "peerA/.env",
+        "id_rsa",
+        "dep/id_rsa",
+        "peerB/key.pem",
+    ] {
+        assert_eq!(
+            verifier.verify(&citation(path, 1, "", "")).status,
+            CitationStatus::Ungrounded
+        );
+    }
+    assert!(
+        verifier
+            .resolve(&dir.path().join("outside.rs").to_string_lossy())
+            .is_none()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(
+            dir.path().join("outside.rs"),
+            dir.path().join("dep/link.rs"),
+        )?;
+        symlink(
+            dir.path().join("peerA/.env"),
+            dir.path().join("peerA/innocent.rs"),
+        )?;
+        symlink(
+            dir.path().join("outside.rs"),
+            dir.path().join("peerB/a/unique.rs"),
+        )?;
+        assert!(verifier.resolve("a/unique.rs").is_none());
+        assert!(verifier.resolve("dep/link.rs").is_none());
+        assert!(verifier.resolve("peerA/innocent.rs").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn hydration_redacts_deduplicates_and_limits() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let roots = roots(dir.path(), &["project"])?;
+    let mut verifier = GroundingVerifier::new(roots.clone());
+    let body = format!(
+        "@decorator\ndef run():\n    token = 'sk-subq-abcdefghijklmnop'\n{}    return 42\n\ndef large():\n{}",
+        "    work()\n".repeat(48),
+        "    run()\n".repeat(190)
+    );
+    fs::write(dir.path().join("project/work.py"), body)?;
+    let small = citation("work.py", 26, "work()", "run");
+    let large = citation("work.py", 153, "run()", "large");
+    let result = verifier.verify_all(&[small.clone(), small.clone(), large], true);
+    let text = result.verified[0].snippet.as_ref().unwrap();
+    assert!(text.contains("1| @decorator") && text.contains("52|     return 42"));
+    assert!(text.contains("[REDACTED:subq_api_key]") && !text.contains("abcdefghijklmnop"));
+    assert!(result.verified[1].snippet.is_none());
+    let big = result.verified[2].snippet.as_ref().unwrap();
+    assert!(big.lines().count() <= 120 && big.contains("153|     run()"));
+    assert!(
+        verifier
+            .verify_all(std::slice::from_ref(&small), true)
+            .verified[0]
+            .snippet
+            .is_none()
+    );
+    let mut tight = GroundingVerifier::new(roots);
+    tight.max_snippet_tokens = 2;
+    assert!(
+        tight.verify_all(&[small], true).verified[0]
+            .snippet
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn commits_and_related_tests_include_dependencies() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let verifier = GroundingVerifier::new(roots(dir.path(), &["app", "dep"])?);
+    let dep = dir.path().join("dep");
+    let git = |args: &[&str]| -> eyre::Result<String> {
+        let output = Command::new("git")
+            .current_dir(&dep)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()?;
+        eyre::ensure!(
+            output.status.success(),
+            "git failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    git(&["init", "-q"])?;
+    let tree = git(&["write-tree"])?;
+    let hash = git(&["commit-tree", &tree, "-m", "fixture"])?;
+    assert_eq!(verifier.verify_commit(&hash[..12]), Some(hash));
+    assert!(verifier.verify_commit("deadbeefdead").is_none());
+    assert!(verifier.verify_commit("--help").is_none());
+    fs::write(
+        dep.join("test_router.py"),
+        "def test_dispatch():\n    dispatch()\n",
+    )?;
+    fs::write(
+        dir.path().join("app/router_test.go"),
+        "func TestDispatch() { dispatch() }\n",
+    )?;
+    let tests = verifier.related_tests(&["Router.dispatch".into()], &["dep/router.py".into()], 5);
+    assert_eq!(
+        tests,
+        ["dep/test_router.py::test_dispatch", "app/router_test.go"]
+    );
+    Ok(())
+}
+
+#[test]
+fn literal_and_pattern_extraction() {
+    for (task, literal) in [
+        (
+            "Where's the handler that doesn't validate parse_config?",
+            "parse_config",
+        ),
+        ("find parse_config.", "parse_config"),
+        ("class", "class"),
+        ("src/test.rs", "src/test.rs"),
+        ("see ``UserRequest`` and 'config'", "UserRequest"),
+        (
+            "the log says 'connection reset by peer'",
+            "connection reset by peer",
+        ),
+        ("the validator uses r'^[a-z]+$'", "^[a-z]+$"),
+        (
+            "```yaml\nuser: admin\n```\nwhere is load_config",
+            "load_config",
+        ),
+    ] {
+        assert_eq!(extract_literal(task).as_deref(), Some(literal));
+    }
+    for bad in [
+        "`$HOME`",
+        "`$HOME/bin`",
+        "`export PATH=$PATH:/x`",
+        "`$$$ARGS`",
+        "```js\nfoo($X)\n```",
+    ] {
+        assert!(extract_pattern(bad).is_none());
+    }
+    for (task, expected) in [
+        ("find `foo($X)`", "foo($X)"),
+        ("`$HOME`, then `os.environ[$KEY]`", "os.environ[$KEY]"),
+        ("``debug($$$ARGS)``", "debug($$$ARGS)"),
+    ] {
+        assert_eq!(extract_pattern(task).as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn local_hits_preserve_prefix_and_skip_secrets() -> eyre::Result<()> {
+    CancellationToken::new().with_scope(|c| {
+        let dir = tempfile::tempdir()?;
+        let roots = roots(dir.path(), &["peerA", "peerB", "dep"])?;
+        for root in roots.as_slice() {
+            let path = root.path.as_path();
+            fs::write(path.join("lib.rs"), "// public\nfn needle() {}")?;
+            fs::write(path.join(".env"), "needle")?;
+            fs::write(path.join("id_rsa"), "needle")?;
+        }
+        let matches = local_rg(&roots, "needle", 50, &c)?;
+        assert_eq!(matches.len(), 3);
+        for (hit, name) in matches.iter().zip(["peerA", "peerB", "dep"]) {
+            assert_eq!(hit.path, format!("{name}/lib.rs"));
+            assert_eq!(hit.line, 2);
+            assert_eq!(hit.text, "fn needle() {}");
+        }
+        assert_eq!(local_rg(&roots, "needle", 1, &c)?.len(), 1);
+        let empty = local_rg(&roots, "needle", 0, &c)?;
+        assert_eq!(empty, []);
+        Ok(())
+    })
+}
