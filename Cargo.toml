@@ -32,6 +32,10 @@ teamy-cancellation = { version = "=0.8.5", features = ["async", "figue", "arbitr
 facet = { package = "teamy-facet", version = "=0.50.0-rc.11", features = ["uuid", "compact_str", "chrono", "net"] }
 facet-csv = { package = "teamy-facet-csv", version = "=0.50.0-rc.13" }
 facet-json = { package = "teamy-facet-json", version = "=0.50.0-rc.13" }
+facet-value = { package = "teamy-facet-value", version = "=0.50.0-rc.12" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+fastrand = "2"
 facet-pretty = { package = "teamy-facet-pretty", version = "=0.50.0-rc.9" }
 figue = { package = "teamy-figue", version = "=6.0.0-rc.10", features = ["arbitrary"] }
 open = "5"
@@ -42,12 +46,16 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1.49.0", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 teamy-broker-sdk = { git = "https://github.com/TeamDman/teamy-broker.git", rev = "cadb5d4", package = "teamy-broker-sdk" }
 windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Security",
     "Win32_System_Console",
+    "Win32_System_Threading",
 ] }
 
 [features]

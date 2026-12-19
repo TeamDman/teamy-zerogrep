@@ -82,6 +82,9 @@ impl RepoRamSession {
         session.state.prefix_sha256 = session.digest();
         Ok(session)
     }
+    pub(crate) fn into_snapshot(self) -> String {
+        self.body
+    }
     #[must_use]
     pub fn prefix_messages(&self) -> [Message; 2] {
         [

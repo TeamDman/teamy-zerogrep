@@ -8,9 +8,11 @@ use super::session_version_preflight::SessionVersionPreflight;
 use crate::domain::RootAlias;
 use crate::domain::RootSet;
 use crate::domain::SessionId;
+use crate::domain::SessionTarget;
 use crate::domain::SnapshotSha256;
 use crate::domain::TokenBudget;
 use crate::packer::Calibration;
+use crate::packer::PackBudgetError;
 use crate::packer::PackConfig;
 use crate::packer::TokenCounter;
 use crate::paths::CacheHome;
@@ -57,6 +59,53 @@ impl SessionStore {
         c.bail_if_cancelled()?;
         session.saved = Some(self.persist(&session, None)?);
         session.saved_base_sha = Some(session.state.base_sha256.clone());
+        Ok(session)
+    }
+    /// Open a session for a live query. Only an explicit set of roots can create a session.
+    pub(crate) fn resolve_current(
+        &self,
+        target: SessionTarget,
+        max_tokens: TokenBudget,
+        c: &CancellationScope,
+    ) -> eyre::Result<RepoRamSession> {
+        c.bail_if_cancelled()?;
+        let mut session = match target {
+            SessionTarget::Named(id) => self.load(&id)?,
+            SessionTarget::AdHoc(roots) => {
+                let roots = RootSet::new(roots.into_vec())?;
+                let id = SessionId::auto_from_roots(roots.as_slice());
+                if !self.path(&id).join("session.json").try_exists()? {
+                    let mut config =
+                        PackConfig::new(roots.as_slice()[0].alias.as_str().into(), roots);
+                    config.max_tokens = max_tokens;
+                    return self.create(id, config, c);
+                }
+                let saved = self.load(&id)?;
+                // A named session could have been created manually under this auto ID.
+                let saved_roots = saved.state.config.roots.as_slice();
+                eyre::ensure!(
+                    SessionId::auto_from_roots(saved_roots) == id,
+                    "session '{}' does not match the requested roots",
+                    id.as_str()
+                );
+                saved
+            }
+        };
+        eyre::ensure!(
+            session.state.prompt_version == *PROMPT_VERSION,
+            "prompt version changed, run session compact --id {}",
+            session.state.session_id.as_str()
+        );
+        session.refresh(c)?;
+        let status = session.status();
+        let required = status.base_tokens.saturating_add(status.delta_tokens);
+        if required > max_tokens.get() as usize {
+            return Err(PackBudgetError {
+                required,
+                max_tokens: max_tokens.get(),
+            }
+            .into());
+        }
         Ok(session)
     }
     fn lock(dir: &Path) -> eyre::Result<fs::File> {

@@ -1,0 +1,240 @@
+use super::SavantManyResult;
+use super::SavantRequest;
+use super::SavantResult;
+use super::SavantUsage;
+use super::SubqError;
+use super::parse_json_content;
+use super::savant_cost_usd;
+use super::savant_uncached_equivalent_usd;
+use super::strict_schema::field;
+use super::strict_schema::number;
+use super::strict_schema::string;
+use facet_value::Value;
+use futures_util::StreamExt;
+use reqwest::Response;
+use std::collections::BTreeMap;
+use std::future::pending;
+use std::time::Duration;
+use tokio::time::Instant;
+use tokio::time::sleep_until;
+
+/// One wire response. Accumulate only the reasoning length, never the reasoning text.
+#[derive(Debug)]
+pub(super) struct SavantResponse {
+    started: Instant,
+    model: String,
+    choices: BTreeMap<usize, SavantResult>,
+    usage: SavantUsage,
+    streamed: bool,
+    ttft_s: Option<f64>,
+    early_closed: bool,
+}
+
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => sleep_until(at).await,
+        None => pending().await,
+    }
+}
+
+impl SavantResponse {
+    pub(super) fn new(model: &str, streamed: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            model: model.into(),
+            choices: BTreeMap::new(),
+            usage: SavantUsage::default(),
+            streamed,
+            ttft_s: None,
+            early_closed: false,
+        }
+    }
+
+    fn ingest(&mut self, chunk: &Value, n: usize) -> Result<(), SubqError> {
+        if let Some(usage) = field(chunk, "usage").filter(|v| v.is_object()) {
+            self.usage = SavantUsage::from_api(usage);
+        }
+        if let Some(model) = field(chunk, "model").and_then(string) {
+            model.clone_into(&mut self.model);
+        }
+        let Some(choices) = field(chunk, "choices").and_then(Value::as_array) else {
+            if field(chunk, "usage").is_some() {
+                return Ok(());
+            }
+            return Err(SubqError::Parse("missing completion choices".into()));
+        };
+        for (position, choice) in choices.iter().enumerate() {
+            let index = field(choice, "index").and_then(number).unwrap_or(position);
+            if index >= n {
+                return Err(SubqError::Parse(format!("unexpected choice index {index}")));
+            }
+            let result = self.choices.entry(index).or_default();
+            result.choice_index = index;
+            if let Some(reason) = field(choice, "finish_reason").and_then(string) {
+                result.finish_reason = Some(reason.into());
+            }
+            let Some(part) = field(choice, if self.streamed { "delta" } else { "message" }) else {
+                continue;
+            };
+            let content = field(part, "content").and_then(string).unwrap_or_default();
+            let reasoning = field(part, "reasoning")
+                .and_then(string)
+                .filter(|s| !s.is_empty())
+                .or_else(|| field(part, "reasoning_content").and_then(string))
+                .unwrap_or_default();
+            if self.streamed
+                && self.ttft_s.is_none()
+                && (!content.is_empty() || !reasoning.is_empty())
+            {
+                self.ttft_s = Some(self.started.elapsed().as_secs_f64());
+            }
+            result.content.push_str(content);
+            result.reasoning_chars += reasoning.chars().count();
+        }
+        Ok(())
+    }
+
+    fn line(&mut self, line: &[u8], n: usize) -> Result<bool, SubqError> {
+        let Some(data) = line.strip_prefix(b"data:") else {
+            return Ok(false);
+        };
+        let data = data.trim_ascii();
+        if data == b"[DONE]" {
+            return Ok(true);
+        }
+        if !data.is_empty() {
+            let chunk = facet_json::from_slice(data)
+                .map_err(|_error| SubqError::Parse("invalid SSE event".into()))?;
+            self.ingest(&chunk, n)?;
+        }
+        Ok(false)
+    }
+
+    pub(super) async fn read(
+        &mut self,
+        response: Response,
+        request: &SavantRequest,
+        mut deadline: Option<Instant>,
+        grace: Duration,
+    ) -> Result<(), SubqError> {
+        if !self.streamed {
+            let bytes = response.bytes().await?;
+            let data = facet_json::from_slice(&bytes)
+                .map_err(|_error| SubqError::Parse("invalid completion JSON".into()))?;
+            return self.ingest(&data, request.n);
+        }
+        let mut stream = response.bytes_stream();
+        let mut buffer = Vec::new();
+        let mut close_at = None;
+        let target = request.target_valid.filter(|&t| t < request.n);
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = wait_until(close_at) => {
+                    self.early_closed = true;
+                    break;
+                }
+                () = wait_until(deadline) => {
+                    if request.n > 1 && self.choices.values().any(SavantResult::stopped) {
+                        self.early_closed = true;
+                        break;
+                    }
+                    if self.choices.values().all(|r| r.content.is_empty()) {
+                        return Err(SubqError::Deadline);
+                    }
+                    // The deadline bounds time to visible content, not time to finish it.
+                    deadline = None;
+                    continue;
+                }
+                next = stream.next() => next,
+            };
+            let Some(bytes) = next else {
+                self.line(&buffer, request.n)?;
+                break;
+            };
+            for part in bytes?.split_inclusive(|b| *b == b'\n') {
+                buffer.extend_from_slice(part);
+                if part.ends_with(b"\n") {
+                    if self.line(&buffer, request.n)? {
+                        return Ok(());
+                    }
+                    buffer.clear();
+                }
+            }
+            if close_at.is_none()
+                && let Some(target) = target
+                && self
+                    .choices
+                    .values()
+                    .filter(|choice| choice.stopped())
+                    .count()
+                    >= target
+            {
+                close_at = Some(Instant::now().checked_add(grace).ok_or_else(|| {
+                    SubqError::Config("early close grace is out of range".into())
+                })?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        mut self,
+        request: &SavantRequest,
+        estimate: usize,
+        attempts: usize,
+    ) -> SavantManyResult {
+        let latency_s = self.started.elapsed().as_secs_f64();
+        let mut errors = vec![];
+        let mut chars = 0;
+        if self.choices.is_empty() {
+            self.choices.insert(0, SavantResult::default());
+        }
+        for (&index, result) in &mut self.choices {
+            result.attempts = attempts;
+            result.latency_s = latency_s;
+            result.ttft_s = self.ttft_s;
+            result.model.clone_from(&self.model);
+            result.max_tokens_used = request.max_tokens;
+            result.tag.clone_from(&request.tag);
+            result.streamed = self.streamed;
+            chars += result.content.chars().count() + result.reasoning_chars;
+            if result.content.trim().is_empty() {
+                errors.push(format!("choice {index}: empty output"));
+            } else if result.finish_reason.as_deref() == Some("length") {
+                errors.push(format!("choice {index}: truncated"));
+            } else if request.response_format.is_some() {
+                match parse_json_content(&result.content) {
+                    Ok(parsed) => result.parsed = Some(parsed),
+                    Err(error) => errors.push(format!("choice {index}: {error}")),
+                }
+            }
+        }
+        let mut usage = self.usage;
+        if usage.prompt_tokens == 0 && (self.early_closed || request.n > 1) {
+            usage.prompt_tokens = estimate;
+            usage.completion_tokens = usage.completion_tokens.max(chars / 4);
+        }
+        SavantManyResult {
+            results: self.choices.into_values().collect(),
+            usage,
+            cost_usd: savant_cost_usd(
+                usage.prompt_tokens,
+                usage.cached_tokens,
+                usage.completion_tokens,
+            ),
+            uncached_equivalent_usd: savant_uncached_equivalent_usd(
+                usage.prompt_tokens,
+                usage.completion_tokens,
+            ),
+            latency_s,
+            ttft_s: self.ttft_s,
+            attempts,
+            model: self.model,
+            streamed: self.streamed,
+            tag: request.tag.clone(),
+            errors,
+            early_closed: self.early_closed,
+        }
+    }
+}

@@ -1,5 +1,7 @@
 pub mod auth;
+mod auth_helper;
 pub mod cache;
+pub mod calibrate;
 pub mod config;
 pub mod doctor;
 pub mod facet_shape;
@@ -9,6 +11,7 @@ pub mod output;
 pub mod pack;
 mod roots;
 pub mod session;
+pub mod warm;
 
 use crate::cli::cache::CacheArgs;
 use crate::cli::global_args::GlobalArgs;
@@ -65,6 +68,10 @@ impl Cli {
 pub enum Command {
     /// Build an offline canonical snapshot.
     Pack(pack::PackArgs),
+    /// Send a repository snapshot and current deltas to Savant to warm the prompt cache.
+    Warm(warm::WarmArgs),
+    /// Send two repository samples to Savant to calibrate local token estimates.
+    Calibrate(calibrate::CalibrateArgs),
     /// Check tools, provider configuration and repository size offline.
     Doctor(doctor::DoctorArgs),
     /// Manage persisted Repo-RAM sessions.
@@ -86,6 +93,8 @@ impl Command {
     pub async fn invoke(self, cancellation: &CancellationScope) -> eyre::Result<CliOutput> {
         match self {
             Self::Pack(a) => a.invoke(cancellation),
+            Self::Warm(a) => a.invoke(cancellation).await,
+            Self::Calibrate(a) => a.invoke(cancellation).await,
             Self::Doctor(a) => a.invoke(cancellation),
             Self::Session(a) => a.invoke(cancellation),
             Command::Config(args) => args.invoke(&AppHome::resolve()?, cancellation),

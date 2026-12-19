@@ -5,14 +5,14 @@ use super::SessionId;
 /// Explicit session target: either a named/persisted session ID or a validated ad-hoc root set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionTarget {
-    ById(SessionId),
+    Named(SessionId),
     AdHoc(RootSet),
 }
 
 impl SessionTarget {
     #[must_use]
     pub const fn by_id(id: SessionId) -> Self {
-        Self::ById(id)
+        Self::Named(id)
     }
 
     /// # Errors

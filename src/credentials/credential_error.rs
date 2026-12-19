@@ -19,7 +19,7 @@ impl fmt::Display for CredentialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotLoggedIn => {
-                f.write_str("Not logged in. Run auth login or zerogrep_login in this process.")
+                f.write_str("Not logged in. Pass --login on this command to run auth login, or call zerogrep_login in the MCP session.")
             }
             Self::EnvVarMissing => f.write_str("Set SUBQ_API_KEY before running auth login."),
             Self::ProviderNotAvailable => {
@@ -37,7 +37,7 @@ impl fmt::Display for CredentialError {
             }
             Self::BrokerUnavailable(detail) => write!(f, "Broker unavailable: {detail}"),
             Self::LeaseExpired => {
-                f.write_str("Credential lease expired. Run auth login or zerogrep_login again.")
+                f.write_str("Credential lease expired. Pass --login to run auth login again, or call zerogrep_login in the MCP session.")
             }
             Self::InvalidKey => f.write_str("Invalid API key. Supply a nonblank UTF-8 key."),
             Self::Cancelled => f.write_str("Credential acquisition cancelled."),

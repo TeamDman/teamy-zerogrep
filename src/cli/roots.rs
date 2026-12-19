@@ -1,8 +1,29 @@
 use crate::domain::NamedRoot;
 use crate::domain::RootRole;
 use crate::domain::RootSet;
+use crate::domain::SessionId;
+use crate::domain::SessionTarget;
 use crate::domain::TokenBudget;
 use crate::packer::PackConfig;
+
+pub(super) fn target(
+    session: Option<String>,
+    peers: Vec<String>,
+    deps: Vec<String>,
+) -> eyre::Result<SessionTarget> {
+    if let Some(id) = session {
+        eyre::ensure!(
+            peers.is_empty() && deps.is_empty(),
+            "choose either --session or --root with optional --dep-root"
+        );
+        return Ok(SessionTarget::Named(SessionId::new(id)?));
+    }
+    eyre::ensure!(
+        !peers.is_empty(),
+        "provide --session or at least one --root"
+    );
+    Ok(SessionTarget::AdHoc(parse(peers, deps)?))
+}
 
 pub(super) fn parse(peers: Vec<String>, deps: Vec<String>) -> eyre::Result<RootSet> {
     eyre::ensure!(!peers.is_empty(), "provide at least one --root");

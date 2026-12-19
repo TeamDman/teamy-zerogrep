@@ -7,6 +7,7 @@ pub mod operations;
 pub mod packer;
 pub mod paths;
 pub mod session;
+pub mod subq;
 #[cfg(windows)]
 mod windows_startup;
 
