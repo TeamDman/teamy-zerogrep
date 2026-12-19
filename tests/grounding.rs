@@ -210,6 +210,144 @@ fn hydration_redacts_deduplicates_and_limits() -> eyre::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "treesitter")]
+#[test]
+fn symbol_spans_and_snippets_end_at_the_definition() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut verifier = GroundingVerifier::new(roots(dir.path(), &["project"])?);
+    for (file, symbol, source, first, start, end) in [
+        (
+            "job.rs",
+            "Job::run()",
+            "impl Other { fn run() {} }\nimpl Job {\n    #[inline]\n    fn run() {\n        work();\n    }\n}\n// after\n",
+            3,
+            4,
+            6,
+        ),
+        (
+            "job.py",
+            "Job.run",
+            "class Job:\n    @logged\n    def run(self):\n        work()\n\n# after\n",
+            2,
+            3,
+            4,
+        ),
+        (
+            "job.ts",
+            "Job.run",
+            "class Job {\n    run(): void {\n        work();\n    }\n}\n// after\n",
+            2,
+            2,
+            4,
+        ),
+        (
+            "job.tsx",
+            "View",
+            "export const View = () => {\n    return <main />;\n};\n\n// after\n",
+            1,
+            1,
+            3,
+        ),
+        (
+            "job.js",
+            "run",
+            "const run = function () {\n    work();\n};\n// after\n",
+            1,
+            1,
+            3,
+        ),
+        (
+            "job.jsx",
+            "Job.render",
+            "class Job {\n    render() {\n        return <main />;\n    }\n}\n// after\n",
+            2,
+            2,
+            4,
+        ),
+        (
+            "job.go",
+            "Server.Serve",
+            "package main\nfunc (c *Client) Serve() {}\nfunc (s *Server) Serve() {\n    work()\n}\n\n// after\n",
+            3,
+            3,
+            5,
+        ),
+    ] {
+        fs::write(dir.path().join("project").join(file), source)?;
+        let result = verifier.verify_all(&[citation(file, 99, "", symbol)], true);
+        assert_eq!(result.stats.shifted, 1, "{file}");
+        let hit = &result.verified[0];
+        assert_eq!((hit.start_line, hit.end_line), (start, end), "{file}");
+        let snippet = hit.snippet.as_ref().unwrap();
+        assert!(snippet.starts_with(&format!("{first}| ")), "{file}");
+        assert_eq!(snippet.lines().count(), end - first + 1, "{file}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "treesitter")]
+#[test]
+fn hydration_prefers_the_innermost_body_that_contains_the_quote() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut verifier = GroundingVerifier::new(roots(dir.path(), &["project"])?);
+    verifier.max_snippet_lines = 3;
+    verifier.context_lines = 0;
+    fs::write(
+        dir.path().join("project/job.rs"),
+        "fn run() {\n    fn inner() {\n        work();\n    }\n    inner();\n}\n// after\n",
+    )?;
+    let result = verifier.verify_all(&[citation("job.rs", 2, "fn inner", "")], true);
+    assert_eq!(
+        result.verified[0].snippet.as_deref(),
+        Some("2|     fn inner() {\n3|         work();\n4|     }")
+    );
+    let wrong = verifier.verify(&citation("job.rs", 3, "", "Other::inner"));
+    assert_eq!(wrong.status, CitationStatus::Ungrounded);
+    let large = verifier.verify(&citation("job.rs", 5, "inner();", ""));
+    assert_eq!(
+        verifier.snippet(&large).as_deref(),
+        Some("4|     }\n5|     inner();\n6| }")
+    );
+    let by_symbol = verifier.verify(&citation("job.rs", 5, "", "run"));
+    assert_eq!(by_symbol.status, CitationStatus::Exact);
+    assert_eq!(verifier.snippet(&by_symbol), verifier.snippet(&large));
+    Ok(())
+}
+
+#[cfg(feature = "treesitter")]
+#[test]
+fn module_and_type_qualifiers_disambiguate_a_shared_name() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let verifier = GroundingVerifier::new(roots(dir.path(), &["project"])?);
+    fs::write(
+        dir.path().join("project/job.rs"),
+        "impl Job { fn run() {} }\nfn run() {\n    work();\n}\n",
+    )?;
+    for (symbol, expected) in [("Job::run", (1, 1)), ("job::run", (2, 4)), ("run", (2, 4))] {
+        let hit = verifier.verify(&citation("job.rs", 99, "", symbol));
+        assert_eq!((hit.start_line, hit.end_line), expected);
+    }
+    let wrong = verifier.verify(&citation("job.rs", 99, "", "Other::run"));
+    assert_eq!(wrong.status, CitationStatus::Ungrounded);
+    Ok(())
+}
+
+#[test]
+fn partial_syntax_uses_only_the_regex_definition_line() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut verifier = GroundingVerifier::new(roots(dir.path(), &["project"])?);
+    verifier.context_lines = 0;
+    fs::write(
+        dir.path().join("project/job.rs"),
+        "fn run() {\n    work();\n}\n\n// after\nfn unfinished(",
+    )?;
+    let result = verifier.verify_all(&[citation("job.rs", 99, "", "run")], true);
+    let hit = &result.verified[0];
+    assert_eq!((hit.start_line, hit.end_line), (1, 1));
+    assert_eq!(hit.snippet.as_deref(), Some("1| fn run() {"));
+    Ok(())
+}
+
 #[test]
 fn commits_and_related_tests_include_dependencies() -> eyre::Result<()> {
     let dir = tempfile::tempdir()?;

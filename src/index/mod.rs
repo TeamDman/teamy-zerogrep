@@ -14,6 +14,8 @@ mod function_unit;
 pub mod graph;
 pub mod lexical;
 pub mod outline_code;
+#[cfg(feature = "treesitter")]
+mod outline_ts;
 mod repo_view;
 pub mod skeleton;
 

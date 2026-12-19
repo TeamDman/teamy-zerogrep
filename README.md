@@ -14,6 +14,13 @@ TeamyStyle Rust CLI and stateful multi-repo MCP server for ZeroGrep KV-stable "R
 - `TEAMY_ZEROGREP_HOME_DIR`: overrides the resolved application home directory (`AppHome`) for configuration.
 - `TEAMY_ZEROGREP_CACHE_DIR`: overrides the resolved cache directory (`CacheHome`) for rebuildable snapshots, sessions, and telemetry.
 - `SUBQ_API_KEY`: supplies a SubQ API key when using the environment credential provider.
+- Set `ZEROGREP_DISABLE_TREESITTER` to any nonempty value, including `0`, to use regex outlines for that process.
+
+## Code outlines
+
+The default `treesitter` feature bundles grammars for Rust, Python, TypeScript/TSX, JavaScript/JSX and Go. Grounding uses the innermost enclosing function, including adjacent attributes and decorators, when it fits the snippet budget. Unsupported languages and files with parse errors use the regex fallback. Build with `cargo build --no-default-features` to omit the parsers.
+
+The [Tree-sitter runtime](https://github.com/tree-sitter/tree-sitter/releases/tag/v0.24.7) and five official grammar crates are pinned together on ABI 14. They compile bundled C sources via `cc` and share one `tree-sitter-language` crate. Check the ABI and build dependencies together on upgrades, particularly for new `serde` edges.
 
 ## Usage
 

@@ -17,6 +17,7 @@ pub(super) struct GroundingFile {
     lines: Vec<String>,
     normalized: Vec<String>,
     units: Vec<FunctionUnit>,
+    exact_spans: bool,
 }
 
 fn normalize(text: &str) -> String {
@@ -32,20 +33,15 @@ fn quote_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn python_name(path: &str, symbol: &str, unit: &FunctionUnit) -> bool {
-    if !symbol.contains('.') {
-        return unit.name() == symbol;
-    }
-    if unit.qualname == symbol
-        || (unit.qualname.contains('.') && symbol.ends_with(&format!(".{}", unit.qualname)))
-    {
-        return true;
-    }
-    let Some((module, leaf)) = symbol.rsplit_once('.') else {
-        return false;
-    };
-    Path::new(path).file_stem().and_then(|s| s.to_str()) == module.rsplit('.').next()
-        && unit.name() == leaf
+fn qualified_name(symbol: &str, name: &str) -> bool {
+    name == symbol
+        || (name.contains('.')
+            && symbol
+                .strip_suffix(name)
+                .is_some_and(|prefix| prefix.ends_with('.')))
+        || name
+            .strip_suffix(symbol)
+            .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
 impl GroundingFile {
@@ -62,11 +58,12 @@ impl GroundingFile {
 
     pub fn read(path: &Path, snapshot: &str) -> Option<Self> {
         let text = Self::read_redacted(path)?;
-        let units = outline_file(snapshot, &text).functions;
+        let outline = outline_file(snapshot, &text);
         Some(Self {
             lines: text.lines().map(str::to_owned).collect(),
             normalized: text.lines().map(normalize).collect(),
-            units,
+            exact_spans: outline.has_exact_spans(),
+            units: outline.functions,
         })
     }
 
@@ -105,15 +102,25 @@ impl GroundingFile {
         if leaf.is_empty() || leaf.len() > 512 {
             return None;
         }
-        if let Some(unit) = self.units.iter().find(|unit| {
-            if python {
-                python_name(path, symbol, unit)
-            } else {
-                unit.name() == leaf
+        let mut candidates = self
+            .units
+            .iter()
+            .filter(|unit| unit.name() == leaf)
+            .peekable();
+        if let Some(first) = candidates.peek() {
+            // A regex outline can run all the way up to the next definition.
+            if !self.exact_spans {
+                return Some((first.start, first.start));
             }
-        }) {
-            // Only the indentation-aware Python extractor knows where a definition ends.
-            return Some((unit.start, if python { unit.end } else { unit.start }));
+            let dotted = symbol.replace("::", ".");
+            let stem = Path::new(path).file_stem().and_then(|s| s.to_str());
+            let module_prefix = dotted.rsplit('.').nth(1) == stem;
+            let unit = candidates
+                .filter(|u| {
+                    qualified_name(&dotted, &u.qualname) || (module_prefix && u.qualname == leaf)
+                })
+                .min_by_key(|u| u.qualname != dotted)?;
+            return Some((unit.start, unit.end));
         }
         let escaped = regex::escape(leaf);
         let definition = if python {
@@ -191,8 +198,14 @@ impl GroundingFile {
         } else if let Some((lo, hi)) = span {
             if start <= hi && lo <= end {
                 citation.status = CitationStatus::Exact;
-                start = start.min(lo);
-                end = end.max(lo).min(n);
+                // Keep the cited lines as the anchor when the enclosing body
+                // is too large to hydrate in full.
+                if self.exact_spans {
+                    start = start.max(lo);
+                    end = end.min(hi);
+                } else {
+                    end = end.min(n);
+                }
             } else {
                 citation.status = CitationStatus::Shifted;
                 start = lo;
@@ -225,15 +238,15 @@ impl GroundingFile {
         let end = v.end_line.min(n);
         let mut lo = v.start_line.saturating_sub(context).max(1);
         let mut hi = end.saturating_add(context).min(n);
-        if matches!(extension(&v.file).as_str(), ".py" | ".pyi")
+        if self.exact_spans
             && let Some(unit) = self
                 .units
                 .iter()
-                .filter(|u| u.kind != "class" && u.first <= v.start_line && v.start_line <= u.end)
-                .min_by_key(|u| (u.end < end, u.end - u.first))
+                .filter(|u| u.kind != "type" && u.first <= v.start_line && end <= u.end)
+                .min_by_key(|u| u.end - u.first)
         {
-            lo = unit.first.max(1);
-            hi = unit.end.max(end).min(n);
+            lo = unit.first;
+            hi = unit.end;
         }
         if hi - lo + 1 > limit {
             let padding = limit.saturating_sub(end - v.start_line + 1) / 2;

@@ -1,6 +1,8 @@
 use super::FileOutline;
 use super::FunctionUnit;
 use super::definitions;
+#[cfg(feature = "treesitter")]
+use super::outline_ts;
 use crate::packer::CODE_EXTS;
 use crate::packer::DOC_EXTS;
 use crate::packer::Files;
@@ -13,10 +15,10 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use teamy_cancellation::CancellationScope;
 
-const MAX_OUTLINE_CHARS: usize = 6_000;
-const MAX_SIG_CHARS: usize = 140;
+pub(super) const MAX_OUTLINE_CHARS: usize = 6_000;
+pub(super) const MAX_SIG_CHARS: usize = 140;
 
-fn clip(text: String, limit: usize) -> String {
+pub(super) fn clip(text: String, limit: usize) -> String {
     if let Some((offset, _)) = text.char_indices().nth(limit) {
         let cut = text[..offset].rfind('\n').unwrap_or(offset);
         format!("{}\n…", &text[..cut])
@@ -73,6 +75,10 @@ fn import_header(ext: &str, lines: &[&str]) -> Option<String> {
             break;
         }
     }
+    format_imports(imports)
+}
+
+pub(super) fn format_imports(imports: BTreeSet<String>) -> Option<String> {
     if imports.is_empty() {
         return None;
     }
@@ -204,7 +210,10 @@ pub fn outline_file(path: &str, text: &str) -> FileOutline {
     let normalized = normalize_text(text);
     let lines: Vec<_> = normalized.split_terminator('\n').collect();
     if CODE_EXTS.contains(&ext.as_str()) {
-        // An optional syntax extractor can return a complete outline here before the regex fallback.
+        #[cfg(feature = "treesitter")]
+        if let Some(outline) = outline_ts::extract(path, &ext, &normalized, &lines) {
+            return outline;
+        }
         return regex_outline(path, &ext, &lines);
     }
     let prose = DOC_EXTS.contains(&ext.as_str());
@@ -334,8 +343,13 @@ mod tests {
             assert!(outlines.keys().eq(files.keys()));
             assert_eq!(outlines["app.rs"].functions[0].end, 3);
             assert_eq!(outlines["app.rs"].functions[1].qualname, "close");
+            let go_name = if outlines["api.go"].has_exact_spans() {
+                "Client.Send"
+            } else {
+                "Send"
+            };
             for (p, name) in [
-                ("api.go", "Send"),
+                ("api.go", go_name),
                 ("api.ts", "run"),
                 ("api.py", "run"),
                 ("app.rs", "load"),
