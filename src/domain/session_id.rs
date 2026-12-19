@@ -1,7 +1,8 @@
 use super::NamedRoot;
 use super::RootRole;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(facet::Facet, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[facet(transparent)]
 pub struct SessionId(String);
 
 impl SessionId {

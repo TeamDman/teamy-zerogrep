@@ -1,4 +1,5 @@
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(facet::Facet, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[facet(transparent)]
 pub struct TokenBudget(u32);
 
 impl TokenBudget {

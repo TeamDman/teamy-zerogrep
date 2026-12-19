@@ -5,7 +5,7 @@ use super::RootRole;
 pub const DEFAULT_PEER_MAX_COMMITS: u32 = 400;
 pub const DEFAULT_DEPENDENCY_MAX_COMMITS: u32 = 0;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(facet::Facet, Debug, Clone, PartialEq, Eq)]
 pub struct NamedRoot {
     pub alias: RootAlias,
     pub path: RootDir,

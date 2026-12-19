@@ -4,7 +4,9 @@ pub mod credentials;
 pub mod domain;
 pub mod logging_init;
 pub mod operations;
+pub mod packer;
 pub mod paths;
+pub mod session;
 #[cfg(windows)]
 mod windows_startup;
 

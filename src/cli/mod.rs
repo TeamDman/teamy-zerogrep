@@ -1,10 +1,14 @@
 pub mod auth;
 pub mod cache;
 pub mod config;
+pub mod doctor;
 pub mod facet_shape;
 pub mod global_args;
 pub mod home;
 pub mod output;
+pub mod pack;
+mod roots;
+pub mod session;
 
 use crate::cli::cache::CacheArgs;
 use crate::cli::global_args::GlobalArgs;
@@ -59,6 +63,12 @@ impl Cli {
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 #[repr(u8)]
 pub enum Command {
+    /// Build an offline canonical snapshot.
+    Pack(pack::PackArgs),
+    /// Check tools, provider configuration and repository size offline.
+    Doctor(doctor::DoctorArgs),
+    /// Manage persisted Repo-RAM sessions.
+    Session(session::SessionArgs),
     /// Configure SubQ offline.
     Config(config::ConfigArgs),
     /// Manage process-local credentials.
@@ -75,6 +85,9 @@ impl Command {
     /// This function will return an error if the subcommand fails.
     pub async fn invoke(self, cancellation: &CancellationScope) -> eyre::Result<CliOutput> {
         match self {
+            Self::Pack(a) => a.invoke(cancellation),
+            Self::Doctor(a) => a.invoke(cancellation),
+            Self::Session(a) => a.invoke(cancellation),
             Command::Config(args) => args.invoke(&AppHome::resolve()?, cancellation),
             Command::Auth(args) => args.invoke(&AppHome::resolve()?, cancellation).await,
             Command::Cache(args) => args.invoke(),

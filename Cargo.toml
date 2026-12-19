@@ -13,6 +13,11 @@ categories = ["command-line-utilities", "development-tools"]
 documentation = "https://github.com/TeamDman/teamy-zerogrep"
 
 [dependencies]
+ignore = "0.4"
+regex = "1"
+globset = "0.4"
+rayon = "1.10"
+similar = "2"
 arbitrary = { version = "1.4.1", features = ["derive"] }
 chrono = "0.4"
 color-eyre = "0.6.5"

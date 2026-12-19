@@ -2,7 +2,8 @@ use super::NamedRoot;
 use std::collections::HashSet;
 
 /// Validated, non-empty set of roots with unique aliases and canonical directories.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(facet::Facet, Debug, Clone, PartialEq, Eq)]
+#[facet(transparent)]
 pub struct RootSet(Vec<NamedRoot>);
 
 impl RootSet {
