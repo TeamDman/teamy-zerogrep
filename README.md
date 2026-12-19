@@ -85,5 +85,5 @@ Every server starts logged out. Session management, `zerogrep://sessions`, `zero
 ## Provenance & license
 
 - Scaffolded from [teamy-rust-cli](https://github.com/TeamDman/teamy-rust-cli) (`b8dd9d6` with updated Teamy Facet/Figue rc pins).
-- Architecture, prompt structure, and verification gates inspired by and adapted from [yigitkucuk/zerogrep](https://github.com/yigitkucuk/zerogrep) (MIT License, copyright Yigit Kucuk).
+- Architecture, prompt structure, schemas, and verification gates inspired by and adapted from [yigitkucuk/zerogrep](https://github.com/yigitkucuk/zerogrep) (MIT License; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 - Licensed under [MPL-2.0](LICENSE).
