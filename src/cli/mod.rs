@@ -14,6 +14,7 @@ pub mod global_args;
 pub mod home;
 pub mod invariants;
 pub mod locate;
+pub mod mcp;
 pub mod output;
 pub mod pack;
 mod roots;
@@ -58,6 +59,10 @@ pub struct Cli {
 }
 
 impl Cli {
+    pub(crate) fn serves_mcp(&self) -> bool {
+        matches!(self.command, Command::Mcp(_))
+    }
+
     /// # Errors
     ///
     /// This function will return an error if the tokio runtime cannot be built or if the command fails.
@@ -66,9 +71,19 @@ impl Cli {
             .enable_all()
             .build()
             .wrap_err("Failed to build tokio runtime")?;
-        runtime.block_on(cancellation.cancellable_scope(|cancellation| async move {
-            self.command.invoke(&cancellation).await
-        }))
+        let serving = self.serves_mcp();
+        let invoke = |cancellation| async move { self.command.invoke(&cancellation).await };
+        if serving {
+            // Let the server finish writing frames and join its requests on shutdown.
+            let result = runtime.block_on(cancellation.with_async_scope(invoke));
+            // Tokio's blocking stdin read can outlive a cancelled serve future indefinitely.
+            if cancellation.is_cancelled() || result.is_err() {
+                runtime.shutdown_background();
+            }
+            result
+        } else {
+            runtime.block_on(cancellation.cancellable_scope(invoke))
+        }
     }
 }
 
@@ -104,6 +119,8 @@ pub enum Command {
     Doctor(doctor::DoctorArgs),
     /// Manage persisted Repo-RAM sessions.
     Session(session::SessionArgs),
+    /// Serve the Model Context Protocol.
+    Mcp(mcp::McpArgs),
     /// Configure SubQ offline.
     Config(config::ConfigArgs),
     /// Manage process-local credentials.
@@ -134,6 +151,7 @@ impl Command {
             Self::Calibrate(a) => a.invoke(cancellation).await,
             Self::Doctor(a) => a.invoke(cancellation),
             Self::Session(a) => a.invoke(cancellation),
+            Self::Mcp(a) => a.invoke(cancellation).await,
             Command::Config(args) => args.invoke(&AppHome::resolve()?, cancellation),
             Command::Auth(args) => args.invoke(&AppHome::resolve()?, cancellation).await,
             Command::Cache(args) => args.invoke(),

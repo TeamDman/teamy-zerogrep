@@ -43,6 +43,8 @@ struct FacetCliOutput<T> {
 }
 
 impl CliOutput {
+    /// Silent completion for commands such as MCP that already own the output stream.
+    /// Emitting this value neither writes nor flushes, regardless of format.
     #[must_use]
     pub const fn none() -> Self {
         Self(None)

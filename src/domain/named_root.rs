@@ -1,6 +1,7 @@
 use super::RootAlias;
 use super::RootDir;
 use super::RootRole;
+use std::path::Path;
 
 pub const DEFAULT_PEER_MAX_COMMITS: u32 = 400;
 pub const DEFAULT_DEPENDENCY_MAX_COMMITS: u32 = 0;
@@ -21,6 +22,16 @@ impl NamedRoot {
             Some((alias, path)) if !alias.contains(['\\', '/', ':']) => (Some(alias), path),
             _ => (None, spec),
         }
+    }
+
+    /// A server must never resolve a client's path against its own working directory.
+    pub(crate) fn parse_absolute_spec(spec: &str, role: RootRole) -> eyre::Result<Self> {
+        let (_, path) = Self::split(spec);
+        eyre::ensure!(
+            Path::new(path).is_absolute(),
+            "provide an absolute root path or ALIAS=absolute_path"
+        );
+        Self::parse_cli_spec(spec, role)
     }
 
     /// # Errors

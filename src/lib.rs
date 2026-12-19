@@ -4,6 +4,7 @@ pub mod credentials;
 pub mod domain;
 pub mod index;
 pub mod logging_init;
+pub mod mcp;
 pub mod operations;
 pub mod packer;
 pub mod paths;
@@ -103,9 +104,14 @@ pub fn main() -> eyre::Result<()> {
     logging_init::init_logging(&cli.global_args, cancellation_token.clone())?;
 
     // Invoke whatever command was requested and render its output once at the top level
+    let serving = cli.serves_mcp();
     let requested_output_format = cli.global_args.output_format;
     cancellation_token.with_scope(|cancellation| {
         let output = cli.invoke(&cancellation)?;
+        // A successful server shutdown already drained its requests and output.
+        if serving && cancellation.is_cancelled() {
+            return Ok(());
+        }
         cancellation.bail_if_cancelled()?;
         let stdout = io::stdout();
         let output_is_terminal = stdout.is_terminal();

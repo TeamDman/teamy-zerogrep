@@ -45,6 +45,37 @@ cargo run -- calibrate --session my-session --login
 
 `warm` creates or reuses an automatic session for explicit roots, or refreshes an existing named session. Its report includes the session ID and prompt cache key. `calibrate` samples current files for explicit roots or the saved base snapshot for a session. It saves the fitted multiplier to `calibration.json` under the cache directory by default. `--no-persist` still sends both calibration requests.
 
+## Antigravity / MCP Server Setup
+
+Put `teamy-zerogrep` on the launcher's `PATH`. Merge the `zerogrep` entry into `~/.gemini/config/mcp_config.json` and restart the server.
+
+```json
+{
+  "mcpServers": {
+    "zerogrep": {
+      "command": "teamy-zerogrep",
+      "args": ["mcp", "serve"]
+    }
+  }
+}
+```
+
+For the default environment provider, make `SUBQ_API_KEY` available to the server process. On Windows you can instead configure Teamy Broker once with a secret reference and omit the environment variable.
+
+```sh
+teamy-zerogrep config credential set --provider teamy-broker --broker-account "<account>" --broker-secret-ref "op://<vault>/<item>/<field>"
+```
+
+Every server starts logged out. Session management, `zerogrep://sessions`, `zerogrep://auth` and local symbol or ast-grep matches work offline. SubQ calls send repository content to the configured endpoint and can incur charges.
+
+1. Call `zerogrep_login` with `{}`. Use `zerogrep_auth_status` to check the process and `zerogrep_logout` to clear its credential. Never pass keys as tool arguments.
+2. Call `zerogrep_session_create` with `{"session_id":"project","roots":["docs=<absolute-docs-path>","cli=<absolute-cli-path>"]}`. Replace the placeholders with absolute checkout paths. Use `dep_roots` for dependencies.
+3. Call `zerogrep_warm` with `{"session_id":"project"}`. Each analysis call takes either a session ID or a nonempty `roots` array with optional `dep_roots`.
+4. Ask `zerogrep_smart_query` or `zerogrep_surgical_brief` with `{"session_id":"project","task":"Where is the CLI help generated?"}`. After a brief, `zerogrep_verify_change` can reuse the task with just that session ID.
+5. Add a checkout with `zerogrep_session_add_root` and `{"session_id":"project","root":"shared=<absolute-shared-path>"}`. A warmed session records this addition and later file edits as deltas.
+
+**After a restart**, call `zerogrep_login` again and reuse the same session ID and state directory. The default location is `sessions` under the cache directory. To override it, append `"--state-dir", "<absolute-state-path>"` to `args`. With the same prompt version, the saved base messages, `prefix_sha256` and `prompt_cache_key` stay byte-identical across restarts. Repacking or compacting can change the prefix. Provider-side cache retention is independent. Credentials, the last task and sweep history live only in memory.
+
 ## Quality gate
 
 ```powershell

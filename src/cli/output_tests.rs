@@ -314,7 +314,14 @@ fn absent_output_does_not_touch_the_writer() -> eyre::Result<()> {
             fail_flush: true,
             ..CapturingWriter::default()
         };
-        CliOutput::none().emit_to(&mut writer, Some(OutputFormat::Csv), false, &scope)?;
+        for format in [
+            None,
+            Some(OutputFormat::Text),
+            Some(OutputFormat::Json),
+            Some(OutputFormat::Csv),
+        ] {
+            CliOutput::none().emit_to(&mut writer, format, false, &scope)?;
+        }
         assert_eq!(writer.write_calls, 0);
         assert_eq!(writer.flushes, 0);
         Ok(())
