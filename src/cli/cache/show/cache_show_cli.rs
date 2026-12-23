@@ -7,7 +7,11 @@ use facet::Facet;
 
 /// Show the cache path.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
-pub struct CacheShowArgs;
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "CTMP TypeGraph exports braced empty structs as Thing::Record as required by host invocation"
+)]
+pub struct CacheShowArgs {}
 
 impl CacheShowArgs {
     /// # Errors

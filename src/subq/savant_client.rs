@@ -45,15 +45,15 @@ use tokio::time::timeout_at;
 
 #[derive(Debug)]
 pub struct SavantClient {
-    http: Client,
-    config: SavantClientConfig,
-    auth: Arc<AuthSessionStore>,
-    pacer: Arc<TpmPacer>,
-    gate: Arc<BigCallGate>,
-    counter: RwLock<TokenCounter>,
-    concurrency: Semaphore,
-    cooldown_until: Mutex<Option<Instant>>,
-    streaming_rejected: AtomicBool,
+    pub(super) http: Client,
+    pub(super) config: SavantClientConfig,
+    pub(super) auth: Arc<AuthSessionStore>,
+    pub(super) pacer: Arc<TpmPacer>,
+    pub(super) gate: Arc<BigCallGate>,
+    pub(super) counter: RwLock<TokenCounter>,
+    pub(super) concurrency: Semaphore,
+    pub(super) cooldown_until: Mutex<Option<Instant>>,
+    pub(super) streaming_rejected: AtomicBool,
 }
 
 impl SavantClient {

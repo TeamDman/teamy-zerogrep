@@ -2,6 +2,7 @@ mod child_process;
 pub mod cli;
 pub mod config;
 pub mod credentials;
+mod ctmp_provider;
 pub mod domain;
 pub mod index;
 pub mod logging_init;
@@ -59,6 +60,16 @@ fn version() -> String {
 ///
 /// Panics if the CLI schema is invalid (should never happen with correct code).
 pub fn main() -> eyre::Result<()> {
+    if let Some(flag) = std::env::args_os()
+        .nth(1)
+        .and_then(|value| value.into_string().ok())
+        && matches!(
+            flag.as_str(),
+            "--ctmp-export" | "--ctmp-serve" | "--ctmp-call"
+        )
+    {
+        return ctmp_provider::run(&flag);
+    }
     // Install color_eyre for better error reports
     color_eyre::install()?;
     let cancellation_token = CtrlCHandler::default().install()?;

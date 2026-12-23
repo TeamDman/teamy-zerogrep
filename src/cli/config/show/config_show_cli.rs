@@ -8,7 +8,11 @@ use teamy_cancellation::CancellationScope;
 
 /// Show effective configuration with redacted broker references.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
-pub struct ConfigShowArgs;
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "CTMP TypeGraph exports braced empty structs as Thing::Record as required by host invocation"
+)]
+pub struct ConfigShowArgs {}
 
 impl ConfigShowArgs {
     pub(crate) fn invoke(
@@ -16,7 +20,7 @@ impl ConfigShowArgs {
         home: &AppHome,
         cancellation: &CancellationScope,
     ) -> eyre::Result<CliOutput> {
-        let Self = self;
+        let Self {} = self;
         let request = ConfigShowRequest;
         Ok(CliOutput::facet(config_show(request, home, cancellation)?))
     }

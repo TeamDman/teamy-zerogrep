@@ -5,13 +5,17 @@ use eyre::Result;
 use facet::Facet;
 
 #[derive(Facet, Debug)]
-struct HomeShowReport {
-    path: String,
+pub struct HomeShowReport {
+    pub path: String,
 }
 
 /// Show the home path.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
-pub struct HomeShowArgs;
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "CTMP TypeGraph exports braced empty structs as Thing::Record as required by host invocation"
+)]
+pub struct HomeShowArgs {}
 
 impl HomeShowArgs {
     /// # Errors

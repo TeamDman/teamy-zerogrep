@@ -1,4 +1,4 @@
 #[derive(facet::Facet, Debug)]
-pub(super) struct CacheShowReport {
+pub struct CacheShowReport {
     pub path: String,
 }

@@ -24,7 +24,7 @@ pub struct AnalysisArgs {
 }
 
 impl AnalysisArgs {
-    pub(super) async fn resolve(self) -> eyre::Result<(SessionTarget, Option<PathBuf>)> {
+    pub(crate) async fn resolve(self) -> eyre::Result<(SessionTarget, Option<PathBuf>)> {
         spawn_blocking(move || {
             Ok((
                 roots::target(self.session, self.root, self.dep_root)?,
@@ -35,7 +35,7 @@ impl AnalysisArgs {
     }
 }
 
-pub(super) fn input(
+pub(crate) fn input(
     name: &str,
     named: Option<String>,
     positional: Option<String>,

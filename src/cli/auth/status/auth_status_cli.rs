@@ -9,7 +9,11 @@ use teamy_cancellation::CancellationScope;
 
 /// Inspect this process without acquiring credentials.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
-pub struct AuthStatusArgs;
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "CTMP TypeGraph exports braced empty structs as Thing::Record as required by host invocation"
+)]
+pub struct AuthStatusArgs {}
 
 impl AuthStatusArgs {
     pub(crate) async fn invoke(

@@ -6,7 +6,11 @@ use facet::Facet;
 
 /// Delete rebuildable cache entries (snapshots, sessions, calibration).
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
-pub struct CacheCleanArgs;
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "CTMP TypeGraph exports braced empty structs as Thing::Record as required by host invocation"
+)]
+pub struct CacheCleanArgs {}
 
 impl CacheCleanArgs {
     /// # Errors

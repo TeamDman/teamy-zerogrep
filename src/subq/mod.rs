@@ -3,6 +3,7 @@ mod big_call_gate;
 mod big_call_guard;
 pub mod constants;
 mod http;
+mod savant_chat;
 mod savant_client;
 mod savant_client_config;
 mod savant_ledger_entry;

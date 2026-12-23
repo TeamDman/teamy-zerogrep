@@ -8,7 +8,11 @@ use teamy_cancellation::CancellationScope;
 
 /// Validate configuration offline without writing.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
-pub struct ConfigValidateArgs;
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "CTMP TypeGraph exports braced empty structs as Thing::Record as required by host invocation"
+)]
+pub struct ConfigValidateArgs {}
 
 impl ConfigValidateArgs {
     pub(crate) fn invoke(
@@ -16,7 +20,7 @@ impl ConfigValidateArgs {
         home: &AppHome,
         cancellation: &CancellationScope,
     ) -> eyre::Result<CliOutput> {
-        let Self = self;
+        let Self {} = self;
         let request = ConfigValidateRequest;
         Ok(CliOutput::facet(config_validate(
             request,

@@ -1,4 +1,4 @@
-mod analysis_args;
+pub(crate) mod analysis_args;
 pub mod archaeology;
 pub mod ask;
 pub mod auth;
@@ -17,7 +17,7 @@ pub mod locate;
 pub mod mcp;
 pub mod output;
 pub mod pack;
-mod roots;
+pub(crate) mod roots;
 pub mod route;
 pub mod session;
 pub mod sweep;

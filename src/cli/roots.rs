@@ -6,7 +6,7 @@ use crate::domain::SessionTarget;
 use crate::domain::TokenBudget;
 use crate::packer::PackConfig;
 
-pub(super) fn target(
+pub(crate) fn target(
     session: Option<String>,
     peers: Vec<String>,
     deps: Vec<String>,
@@ -25,7 +25,7 @@ pub(super) fn target(
     Ok(SessionTarget::AdHoc(parse(peers, deps)?))
 }
 
-pub(super) fn parse(peers: Vec<String>, deps: Vec<String>) -> eyre::Result<RootSet> {
+pub(crate) fn parse(peers: Vec<String>, deps: Vec<String>) -> eyre::Result<RootSet> {
     eyre::ensure!(!peers.is_empty(), "provide at least one --root");
     let mut roots = peers
         .into_iter()
@@ -39,7 +39,7 @@ pub(super) fn parse(peers: Vec<String>, deps: Vec<String>) -> eyre::Result<RootS
     }
     RootSet::new(roots)
 }
-pub(super) fn config(
+pub(crate) fn config(
     peers: Vec<String>,
     deps: Vec<String>,
     max: Option<u32>,
