@@ -6,6 +6,7 @@ use super::json_rpc::JsonRpcResponse;
 use super::resources;
 use super::tool_dispatch;
 use super::tool_registry;
+use crate::build_version_info::BuildVersionInfo;
 use facet_value::VObject;
 use facet_value::Value;
 use facet_value::value;
@@ -232,7 +233,10 @@ impl McpServer {
         Ok(value!({
             "protocolVersion": (version),
             "capabilities": {"tools": {}, "resources": {}},
-            "serverInfo": {"name": (env!("CARGO_PKG_NAME")), "version": (env!("CARGO_PKG_VERSION"))},
+            "serverInfo": {
+                "name": (env!("CARGO_PKG_NAME")),
+                "version": (BuildVersionInfo::mcp_server_version())
+            },
             "instructions": (INSTRUCTIONS)
         }))
     }
@@ -246,7 +250,10 @@ impl McpServer {
         let params = params.as_object().ok_or(JsonRpcError::INVALID_PARAMS)?;
         if method == "resources/read" {
             let uri = json_rpc::string(params, "uri").ok_or(JsonRpcError::INVALID_PARAMS)?;
-            if !matches!(uri, "zerogrep://sessions" | "zerogrep://auth") {
+            if !matches!(
+                uri,
+                "zerogrep://sessions" | "zerogrep://auth" | "zerogrep://version"
+            ) {
                 return Err(JsonRpcError::RESOURCE_NOT_FOUND);
             }
             return resources::read(state, uri, cancellation)

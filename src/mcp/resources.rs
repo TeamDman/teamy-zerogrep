@@ -1,4 +1,5 @@
 use super::McpState;
+use crate::build_version_info::BuildVersionInfo;
 use crate::operations;
 use crate::operations::SessionRequest;
 use crate::session::SessionStore;
@@ -10,7 +11,8 @@ use tokio::task::spawn_blocking;
 pub(super) fn list() -> Value {
     value!({"resources":[
         {"uri":"zerogrep://sessions","name":"Persisted sessions","mimeType":"application/json"},
-        {"uri":"zerogrep://auth","name":"SubQ login status","mimeType":"application/json"}
+        {"uri":"zerogrep://auth","name":"SubQ login status","mimeType":"application/json"},
+        {"uri":"zerogrep://version","name":"Running binary build and version info","mimeType":"application/json"}
     ]})
 }
 
@@ -20,6 +22,7 @@ pub(super) async fn read(
     c: &CancellationScope,
 ) -> eyre::Result<Value> {
     let text = match uri {
+        "zerogrep://version" => facet_json::to_string(&BuildVersionInfo::current())?,
         "zerogrep://auth" => {
             let report =
                 operations::auth_status_with_config(&state.config, &state.runtime.auth, c).await?;

@@ -1164,6 +1164,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates all CTMP v3 model backend payloads against the exported schema in one test"
+    )]
     fn payloads_and_defaulted_cli_arguments_validate_against_exported_graph() -> Result<()> {
         let manifest = registration()?;
         let descriptor = &manifest.mods[0];

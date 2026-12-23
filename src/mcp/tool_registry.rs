@@ -73,6 +73,12 @@ impl ToolDefinition {
 
 const TOOLS: &[ToolDefinition] = &[
     ToolDefinition::local(
+        "zerogrep_version",
+        "Inspect the running teamy-zerogrep binary version, git revision, build timestamp, PID, and executable path.",
+        &[],
+        &[],
+    ),
+    ToolDefinition::local(
         "zerogrep_login",
         "Acquire the configured SubQ credential for this process. Takes no secrets as arguments.",
         &[],

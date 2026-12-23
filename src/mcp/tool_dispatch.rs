@@ -2,6 +2,7 @@ use super::McpState;
 use super::ToolArguments;
 use super::analysis;
 use super::tool_registry::ToolDefinition;
+use crate::build_version_info::BuildVersionInfo;
 use crate::credentials::AuthSessionStore;
 use crate::domain::NamedRoot;
 use crate::domain::RootAlias;
@@ -63,6 +64,9 @@ async fn dispatch(
         return analysis::analyze(state, &mut session, target, name, &args, c).await;
     }
     let auth = &state.runtime.auth;
+    if name == "zerogrep_version" {
+        return Ok(facet_json::to_string(&BuildVersionInfo::current())?);
+    }
     let status = match name {
         "zerogrep_login" => operations::auth_login_with_config(&state.config, auth, c).await?,
         "zerogrep_logout" => operations::auth_logout_with_config(&state.config, auth, c).await?,

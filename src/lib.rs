@@ -1,3 +1,4 @@
+pub mod build_version_info;
 mod child_process;
 pub mod cli;
 pub mod config;
@@ -16,38 +17,15 @@ pub mod verify;
 #[cfg(windows)]
 mod windows_startup;
 
+use crate::build_version_info::BuildVersionInfo;
 use crate::cli::Cli;
-use chrono::DateTime;
-use chrono::Local;
-use chrono::Utc;
 use std::io::IsTerminal;
 use std::io::{self};
 use teamy_cancellation::CtrlCHandler;
 
 /// Version string combining package version, git repository metadata, and build time.
 fn version() -> String {
-    let built_at = option_env!("BUILD_TIMESTAMP_UNIX")
-        .and_then(|value| value.parse::<i64>().ok())
-        .and_then(|timestamp| DateTime::<Utc>::from_timestamp(timestamp, 0))
-        .map_or_else(
-            || "unknown build time".to_string(),
-            |timestamp| {
-                timestamp
-                    .with_timezone(&Local)
-                    .format("%Y-%m-%d %H:%M:%S %Z")
-                    .to_string()
-            },
-        );
-
-    format!(
-        "{} (repo {}, branch {}, rev {}, worktree {}, built {})",
-        env!("CARGO_PKG_VERSION"),
-        env!("GIT_REPOSITORY_URL"),
-        env!("GIT_BRANCH"),
-        env!("GIT_REVISION"),
-        env!("GIT_WORKTREE_STATUS"),
-        built_at,
-    )
+    BuildVersionInfo::current().cli_version_string()
 }
 
 /// Entrypoint for the program.

@@ -13,6 +13,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 use subq_call::loopback;
+use teamy_zerogrep::build_version_info::BuildVersionInfo;
 use teamy_zerogrep::credentials::AuthStatusReport;
 use teamy_zerogrep::domain::SnapshotSha256;
 use teamy_zerogrep::operations::SessionReport;
@@ -44,6 +45,7 @@ fn root(dir: &Path, name: &str, file: &str, source: &str) -> eyre::Result<String
 
 fn check_tools(list: &Value) {
     let mut expected = BTreeSet::from([
+        "zerogrep_version",
         "zerogrep_login",
         "zerogrep_auth_status",
         "zerogrep_logout",
@@ -112,12 +114,25 @@ async fn handshake_discovery_and_protocol_errors_keep_stdout_framed() -> eyre::R
     assert_eq!(mcp.result(id).await?, value!({}));
     check_tools(&mcp.rpc("tools/list", value!({})).await?);
     let result = mcp.rpc("resources/list", value!({})).await?;
-    let mut uris = BTreeSet::from(["zerogrep://sessions", "zerogrep://auth"]);
+    let mut uris = BTreeSet::from([
+        "zerogrep://sessions",
+        "zerogrep://auth",
+        "zerogrep://version",
+    ]);
     for entry in field(&result, "resources").as_array().unwrap() {
         assert_eq!(string(entry, "mimeType"), "application/json");
         assert!(uris.remove(string(entry, "uri")));
     }
     assert!(uris.is_empty());
+    let version_resource = mcp.resource("zerogrep://version").await?;
+    let version_info: BuildVersionInfo = facet_json::from_str(&version_resource)?;
+    assert_eq!(version_info.package_version, env!("CARGO_PKG_VERSION"));
+    assert_ne!(version_info.git_revision, "");
+    let version_tool = mcp.call("zerogrep_version", value!({})).await?;
+    assert_eq!(
+        facet_json::from_str::<BuildVersionInfo>(&version_tool)?,
+        version_info
+    );
     let auth = mcp.resource("zerogrep://auth").await?;
     assert!(!facet_json::from_str::<AuthStatusReport>(&auth)?.logged_in);
     let sessions = mcp.resource("zerogrep://sessions").await?;
