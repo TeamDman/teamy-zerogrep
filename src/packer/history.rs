@@ -1,36 +1,40 @@
+use super::HeadStatus;
 use super::PackConfig;
 use super::T1;
-use super::T2;
-use super::T3;
 use super::classify;
+use super::commit_record::CommitRecord;
 use super::globs;
+use super::key_diff::KeyDiff;
 use super::redact_secrets;
-use super::skip_reason;
+use crate::child_process::drain_stderr;
 use crate::domain::NamedRoot;
+use globset::GlobSet;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::io::BufReader;
 use std::process::Command;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
 use teamy_cancellation::CancellationScope;
 
 const GIT_SHOW_BATCH_SIZE: usize = 100;
 const MAX_COMMIT_BODY_CHARS: usize = 1200;
 const MAX_COMMIT_STAT_LINES: usize = 40;
 
-struct CommitRecord {
-    hash: String,
-    time: i64,
-    date: String,
-    subject: String,
-    body: String,
-    stat: Vec<String>,
+fn git_command(root: &NamedRoot) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(root.path.as_path())
+        .stdin(Stdio::null())
+        .args(["-c", "core.quotepath=off"]);
+    command
 }
 
 fn git(root: &NamedRoot, args: &[&str]) -> eyre::Result<String> {
-    let out = Command::new("git")
-        .current_dir(root.path.as_path())
-        .args(["-c", "core.quotepath=off"])
-        .args(args)
-        .output()?;
+    let out = git_command(root).args(args).output()?;
     eyre::ensure!(
         out.status.success(),
         "git {} failed: {}",
@@ -40,79 +44,97 @@ fn git(root: &NamedRoot, args: &[&str]) -> eyre::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-pub(super) fn head(root: &NamedRoot) -> String {
-    if root.path.as_path().join(".git").exists()
-        && let Ok(s) = git(root, &["rev-parse", "--verify", "HEAD"])
-    {
-        return s.trim().to_owned();
+pub(crate) fn working_tree_head(root: &NamedRoot) -> eyre::Result<HeadStatus> {
+    let out = git_command(root)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .output()?;
+    if out.status.success() {
+        return Ok(HeadStatus::Commit(
+            String::from_utf8(out.stdout)?.trim().into(),
+        ));
     }
-    "unknown".into()
+    if out.status.code() == Some(1) && out.stderr.is_empty() {
+        // A missing branch ref is normal in a newly initialized repository. A broken
+        // or detached HEAD must not mask a failed revision lookup.
+        let branch = git(root, &["symbolic-ref", "HEAD"])?;
+        let check = git_command(root)
+            .args(["show-ref", "--verify", "--quiet", branch.trim()])
+            .output()?;
+        if check.status.code() == Some(1) && check.stderr.is_empty() {
+            return Ok(HeadStatus::UnbornHead);
+        }
+        eyre::ensure!(
+            check.status.success(),
+            "git show-ref failed: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+    eyre::bail!(
+        "git rev-parse failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
 }
 
-fn diff_priority(path: &str) -> u8 {
-    match classify(path) {
-        T2 => 0,
-        T3 => 1,
-        T1 => 2,
-        _ => 3,
+pub(super) fn head_status(root: &NamedRoot) -> HeadStatus {
+    // Avoid including an enclosing repo's history when targeting only a subdirectory.
+    match root.path.as_path().join(".git").try_exists() {
+        Ok(false) => HeadStatus::NotGitRepo,
+        Ok(true) => {
+            working_tree_head(root).unwrap_or_else(|error| HeadStatus::GitError(error.to_string()))
+        }
+        Err(error) => HeadStatus::GitError(error.to_string()),
     }
 }
 
-fn extract_key_diff(diff_text: &str, exclude: &globset::GlobSet, cfg: &PackConfig) -> String {
-    let mut per_file: Vec<(u8, String, Vec<String>)> = Vec::new();
-    for section in diff_text.split("diff --git ").skip(1) {
-        let Some((header, body)) = section.split_once('\n') else {
-            continue;
-        };
-        let Some((_, path)) = header.split_once(" b/") else {
-            continue;
-        };
-        if skip_reason(path).is_some()
-            || exclude.is_match(path)
-            || [".md", ".rst", ".txt", ".lock", ".svg", ".json"]
-                .iter()
-                .any(|s| path.ends_with(s))
+fn stream_show(
+    command: &mut Command,
+    exclude: &GlobSet,
+    cfg: &PackConfig,
+    c: &CancellationScope,
+    diffs: &mut HashMap<String, String>,
+) -> eyre::Result<()> {
+    c.bail_if_cancelled()?;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("piped git stdout");
+    let stderr = child.stderr.take().expect("piped git stderr");
+    let child = Arc::new(Mutex::new(child));
+    // Interrupt blocking stdout reads, including before Git has emitted its first line.
+    let _listener = c.register_listener({
+        let child = Arc::clone(&child);
+        move |_| {
+            let mut child = child.lock().expect("git child mutex");
+            drop(child.stdin.take());
+            if let Err(error) = child.kill() {
+                tracing::warn!(%error, "could not stop cancelled git show");
+            }
+        }
+    });
+    thread::scope(|scope| {
+        let diagnostic = scope.spawn(move || drain_stderr(stderr));
+        let parsed = KeyDiff::read_stream(BufReader::new(stdout), exclude, cfg, c, diffs);
+        if parsed.is_err()
+            && !c.is_cancelled()
+            && let Err(error) = child.lock().expect("git child mutex").kill()
         {
-            continue;
+            tracing::warn!(%error, "could not stop git show after read failure");
         }
-        let clean = redact_secrets(body).0;
-        let lines: Vec<String> = clean
-            .lines()
-            .filter(|l| {
-                l.starts_with(['+', '-'])
-                    && !l.starts_with("+++")
-                    && !l.starts_with("---")
-                    && !l[1..].trim().is_empty()
-            })
-            .map(|line| {
-                let mut truncated = String::new();
-                let mut chars = line.chars();
-                truncated.extend(chars.by_ref().take(cfg.max_diff_line_chars));
-                if chars.next().is_some() {
-                    truncated.push('…');
-                }
-                truncated
-            })
-            .collect();
-        if !lines.is_empty() {
-            per_file.push((diff_priority(path), path.to_owned(), lines));
-        }
-    }
-    per_file.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let mut out = String::new();
-    let mut remaining = cfg.max_diff_lines_per_commit;
-    for (_, path, lines) in per_file {
-        if remaining == 0 {
-            break;
-        }
-        let take = lines.len().min(remaining);
-        let _ = writeln!(out, "@ {path}");
-        for line in &lines[..take] {
-            let _ = writeln!(out, "{line}");
-        }
-        remaining -= take;
-    }
-    out
+        // EOF can precede process exit. Keep the mutex available for cancellation until reaped.
+        let status = loop {
+            if let Some(status) = child.lock().expect("git child mutex").try_wait()? {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let stderr = diagnostic.join().expect("git stderr drain panicked")?;
+        c.bail_if_cancelled()?;
+        parsed?;
+        eyre::ensure!(status.success(), "git show failed ({status}): {stderr}");
+        Ok(())
+    })
 }
 
 fn collect_key_diffs(
@@ -127,35 +149,22 @@ fn collect_key_diffs(
     }
     let exclude = globs(&root.exclude_globs)?;
     for chunk in commits.chunks(GIT_SHOW_BATCH_SIZE) {
-        c.bail_if_cancelled()?;
-        let mut args = vec![
-            "show",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--unified=0",
-            "--format=%x1e%H",
-        ];
-        for commit in chunk {
-            args.push(commit.hash.as_str());
-        }
-        args.push("--");
-        args.push(".");
-        let output = git(root, &args)?;
-        for record in output.split('\x1e').skip(1) {
-            let Some((hash, patch)) = record.split_once('\n') else {
-                continue;
-            };
-            let hash = hash.trim();
-            if hash.is_empty() {
-                continue;
-            }
-            let extracted = extract_key_diff(patch, &exclude, cfg);
-            if !extracted.is_empty() {
-                diffs.insert(hash.to_owned(), extracted);
-            }
-        }
+        let mut command = git_command(root);
+        command
+            .args([
+                "show",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--unified=0",
+                "--format=%x1e%H",
+            ])
+            .args(chunk.iter().map(|commit| &commit.hash))
+            .args(["--", "."]);
+        stream_show(&mut command, &exclude, cfg, c, &mut diffs)?;
     }
     Ok(diffs)
 }
@@ -263,4 +272,83 @@ pub(super) fn collect(
         ));
     }
     Ok(commits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::RootRole;
+    use crate::domain::RootSet;
+    use crate::packer::TokenCounter;
+    use crate::packer::pack;
+    use std::fs;
+    use std::path::Path;
+    use teamy_cancellation::CancellationToken;
+
+    fn peer(path: &Path) -> eyre::Result<NamedRoot> {
+        NamedRoot::parse_cli_spec(&format!("peer={}", path.display()), RootRole::Peer)
+    }
+
+    #[test]
+    fn non_git_and_unborn_heads_are_distinct_from_git_errors() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = peer(dir.path())?;
+        assert_eq!(head_status(&root), HeadStatus::NotGitRepo);
+        git(&root, &["init", "-q", "-b", "main"])?;
+        assert_eq!(head_status(&root), HeadStatus::UnbornHead);
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested)?;
+        let nested = peer(&nested)?;
+        assert_eq!(head_status(&nested), HeadStatus::NotGitRepo);
+        assert_eq!(working_tree_head(&nested)?, HeadStatus::UnbornHead);
+        fs::write(dir.path().join(".git/HEAD"), "invalid HEAD\n")?;
+        assert!(matches!(head_status(&root), HeadStatus::GitError(_)));
+        let cfg = PackConfig::new("test".into(), RootSet::new(vec![root])?);
+        let packed =
+            CancellationToken::new().with_scope(|c| pack(&cfg, &TokenCounter::default(), &c))?;
+        assert!(
+            packed.manifest.scan["peer"]
+                .history_error
+                .as_deref()
+                .is_some_and(|e| e.contains("git rev-parse"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn show_reports_git_diagnostics_and_stops_on_cancellation() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = peer(dir.path())?;
+        let cfg = PackConfig::new("test".into(), RootSet::new(vec![root.clone()])?);
+        let exclude = globs(&root.exclude_globs)?;
+        let mut diffs = HashMap::new();
+        let mut bad = git_command(&root);
+        bad.arg("show");
+        let error = CancellationToken::new()
+            .with_scope(|c| stream_show(&mut bad, &exclude, &cfg, &c, &mut diffs))
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("git show failed") && !message.ends_with(": "),
+            "{message}"
+        );
+
+        // This child blocks until the input pipe closes. No stdout line arrives to poll.
+        let mut blocked = git_command(&root);
+        blocked
+            .args(["hash-object", "--stdin"])
+            .stdin(Stdio::piped());
+        let token = CancellationToken::new();
+        let error = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                token.request_cancel("stop git show");
+            });
+            token
+                .with_scope(|c| stream_show(&mut blocked, &exclude, &cfg, &c, &mut diffs))
+                .unwrap_err()
+        });
+        assert!(error.to_string().contains("stop git show"), "{error}");
+        Ok(())
+    }
 }

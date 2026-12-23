@@ -76,6 +76,7 @@ mod warm;
 mod warm_report;
 mod warm_request;
 mod working_diff;
+mod working_diff_report;
 
 pub use archaeology::*;
 pub use archaeology_request::*;

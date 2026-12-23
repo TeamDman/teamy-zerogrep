@@ -1,7 +1,7 @@
 use crate::cli::global_args::GlobalArgs;
 use chrono::Local;
 use eyre::bail;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::sync::Arc;
 use std::sync::Mutex;
 use teamy_cancellation::CancellationToken;
@@ -37,16 +37,6 @@ fn tracy_log_filter_directives() -> [&'static str; 7] {
         "regalloc2=warn",
         "wasmtime=warn",
     ]
-}
-
-#[expect(
-    clippy::disallowed_macros,
-    reason = "Logging initialization failed, so this bootstrap diagnostic cannot rely on the requested subscriber"
-)]
-fn report_logging_init_failure(error: &dyn std::fmt::Display) {
-    eprintln!(
-        "Failed to initialize tracing subscriber - are you running `cargo test`? If so, multiple test entrypoints may be running from the same process. https://github.com/tokio-rs/console/issues/505 : {error}"
-    );
 }
 
 #[cfg(all(feature = "tracy", not(test)))]
@@ -99,7 +89,10 @@ pub fn init_logging(
         if let Some(parent) = json_log_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = File::create(json_log_path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(json_log_path)?;
         let file = Arc::new(Mutex::new(file));
         let json_writer = BoxMakeWriter::new(move || {
             file.lock()
@@ -129,7 +122,7 @@ pub fn init_logging(
         subscriber.with(tracing_tracy::TracyLayer::default().with_filter(tracy_log_filter()?));
 
     if let Err(error) = subscriber.try_init() {
-        report_logging_init_failure(&error);
+        tracing::warn!(%error, "Failed to initialize tracing subscriber");
         return Ok(());
     }
 

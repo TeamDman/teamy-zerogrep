@@ -135,7 +135,7 @@ async fn hydrate_citations(
             .iter()
             .map(|v| v.symbol.clone())
             .collect::<Vec<_>>();
-        let tests = verifier.related_tests(&names, &paths, 10);
+        let tests = verifier.related_tests(&names, &paths, 10, &scope)?;
         eyre::Ok((result.verified, tests))
     })
     .await??;

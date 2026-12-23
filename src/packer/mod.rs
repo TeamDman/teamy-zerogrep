@@ -1,7 +1,10 @@
 mod calibration;
 mod calibration_v1;
 mod canonical;
+mod commit_record;
+mod head_status;
 mod history;
+mod key_diff;
 mod pack_budget_error;
 mod pack_config;
 mod pack_manifest;
@@ -16,6 +19,8 @@ mod unit;
 
 pub use calibration::*;
 pub use canonical::*;
+pub(crate) use head_status::HeadStatus;
+pub(crate) use history::working_tree_head;
 pub use pack_budget_error::*;
 pub use pack_config::*;
 pub use pack_manifest::*;

@@ -1,4 +1,5 @@
 use super::Files;
+use super::HeadStatus;
 use super::PackBudgetError;
 use super::PackConfig;
 use super::PackManifest;
@@ -37,8 +38,16 @@ fn assemble(
         c.bail_if_cancelled()?;
         let alias = root.alias.as_str();
         let extra = root.role == RootRole::Dependency;
-        let (scan, report) = scan_repo(root, cfg.max_data_file_bytes, c)?;
-        let sha = history::head(root);
+        let (scan, mut report) = scan_repo(root, cfg.max_data_file_bytes, c)?;
+        let sha = match history::head_status(root) {
+            HeadStatus::Commit(sha) => sha,
+            HeadStatus::NotGitRepo | HeadStatus::UnbornHead => "unknown".into(),
+            HeadStatus::GitError(error) => {
+                tracing::warn!(root = alias, %error, "could not inspect git HEAD");
+                report.history_error = Some(error);
+                "unknown".into()
+            }
+        };
         let short = sha.chars().take(12).collect::<String>();
         let mut units = Vec::new();
         let mut tree = vec![];

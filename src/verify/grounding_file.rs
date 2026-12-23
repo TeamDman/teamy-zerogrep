@@ -86,46 +86,54 @@ impl GroundingFile {
         Some((index + 1, end))
     }
 
-    fn find_quote(&self, quote: &[String], start: usize, end: usize) -> Option<(usize, usize)> {
-        (start.saturating_sub(1)..end.min(self.lines.len())).find_map(|i| self.quote_at(i, quote))
+    fn quote_hits(
+        &self,
+        quote: &[String],
+        start: usize,
+        end: usize,
+        spans: &[(usize, usize)],
+    ) -> impl Iterator<Item = (usize, usize)> {
+        (start.saturating_sub(1)..end.min(self.lines.len()))
+            .filter_map(move |i| self.quote_at(i, quote))
+            .filter(move |&(lo, hi)| {
+                spans.is_empty() || spans.iter().any(|&(a, b)| lo <= b && a <= hi)
+            })
     }
 
-    fn unique_quote(&self, quote: &[String]) -> Option<(usize, usize)> {
-        let mut hits = (0..self.lines.len()).filter_map(|i| self.quote_at(i, quote));
-        let hit = hits.next()?;
-        hits.next().is_none().then_some(hit)
-    }
-
-    fn symbol_span(&self, path: &str, symbol: &str) -> Option<(usize, usize)> {
+    fn symbol_spans(&self, path: &str, symbol: &str) -> Vec<(usize, usize)> {
         let python = matches!(extension(path).as_str(), ".py" | ".pyi");
-        let leaf = symbol.rsplit(['.', ':']).next()?;
+        let leaf = symbol.rsplit(['.', ':']).next().unwrap_or_default();
         if leaf.is_empty() || leaf.len() > 512 {
-            return None;
+            return Vec::new();
         }
         let mut candidates = self
             .units
             .iter()
             .filter(|unit| unit.name() == leaf)
             .peekable();
-        if let Some(first) = candidates.peek() {
+        if candidates.peek().is_some() {
             // A regex outline can run all the way up to the next definition.
             if !self.exact_spans {
-                return Some((first.start, first.start));
+                return candidates.map(|unit| (unit.start, unit.start)).collect();
             }
             let dotted = symbol.replace("::", ".");
             let stem = Path::new(path).file_stem().and_then(|s| s.to_str());
             let module_prefix = dotted.rsplit('.').nth(1) == stem;
-            let unit = candidates
+            let mut matches = candidates
                 .filter(|u| {
                     qualified_name(&dotted, &u.qualname) || (module_prefix && u.qualname == leaf)
                 })
-                .min_by_key(|u| u.qualname != dotted)?;
-            return Some((unit.start, unit.end));
+                .collect::<Vec<_>>();
+            matches.sort_by_key(|u| u.qualname != dotted);
+            return matches
+                .into_iter()
+                .map(|unit| (unit.start, unit.end))
+                .collect();
         }
         let escaped = regex::escape(leaf);
         let definition = if python {
             if symbol.contains('.') {
-                return None;
+                return Vec::new();
             }
             format!(
                 r"^\s*(?:class\s+{escaped}\b|{escaped}\b\s*(?::[^=]+)?=[^=]|(?:from\s+[\w.]+\s+)?import\s+.*\b{escaped}\b)"
@@ -135,21 +143,27 @@ impl GroundingFile {
                 r"\b(?:def|class|function|func|fn|const|let|var|type|interface|struct|enum)\s+{escaped}\b"
             )
         };
-        let definition = Regex::new(&definition).ok()?;
-        if let Some(index) = self.lines.iter().position(|s| definition.is_match(s)) {
-            return Some((index + 1, index + 1));
+        let definition = Regex::new(&definition).expect("escaped definition expression");
+        let matches = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| definition.is_match(line))
+            .map(|(i, _)| (i + 1, i + 1))
+            .collect::<Vec<_>>();
+        if python || !matches.is_empty() {
+            return matches;
         }
-        if python {
-            return None;
-        }
-        let word = Regex::new(&format!(r"\b{escaped}\b")).ok()?;
+        let word = Regex::new(&format!(r"\b{escaped}\b")).expect("escaped symbol expression");
         self.lines
             .iter()
-            .position(|line| {
+            .enumerate()
+            .filter(|(_, line)| {
                 let line = line.trim_start();
                 !["#", "//", "/*", "*"].iter().any(|p| line.starts_with(p)) && word.is_match(line)
             })
-            .map(|i| (i + 1, i + 1))
+            .map(|(i, _)| (i + 1, i + 1))
+            .collect()
     }
 
     pub fn verify(&self, citation: &mut VerifiedCitation, window: usize) {
@@ -167,27 +181,43 @@ impl GroundingFile {
         let length = quoted.join(" ").chars().count();
         let symbol = citation.symbol.trim().trim_matches('`');
         let symbol = symbol.strip_suffix("()").unwrap_or(symbol);
-        let span = (!symbol.is_empty())
-            .then(|| self.symbol_span(&citation.file, symbol))
-            .flatten();
-        if !symbol.is_empty() && span.is_none() {
+        let spans = self.symbol_spans(&citation.file, symbol);
+        if !symbol.is_empty() && spans.is_empty() {
             citation.reason = format!("symbol {symbol:?} not found in file");
             return;
         }
         if length >= 4 {
-            if let Some((_, last)) = self.find_quote(&quoted, start, end) {
+            let required = if self.exact_spans {
+                spans.as_slice()
+            } else {
+                &[]
+            };
+            if let Some((_, last)) = self.quote_hits(&quoted, start, end, required).next() {
                 citation.status = CitationStatus::Exact;
                 end = end.max(last).min(n);
             } else {
-                let nearby = self.find_quote(
-                    &quoted,
-                    start.saturating_sub(window),
-                    end.saturating_add(window),
-                );
-                let hit =
-                    nearby.or_else(|| (length >= 12).then(|| self.unique_quote(&quoted)).flatten());
+                let nearby = self
+                    .quote_hits(
+                        &quoted,
+                        start.saturating_sub(window),
+                        end.saturating_add(window),
+                        required,
+                    )
+                    .next();
+                let hit = nearby.or_else(|| {
+                    if length < 12 && required.is_empty() {
+                        return None;
+                    }
+                    let mut hits = self.quote_hits(&quoted, 1, n, required);
+                    let first = hits.next()?;
+                    hits.next().is_none().then_some(first)
+                });
                 let Some((lo, hi)) = hit else {
-                    citation.reason = "quote not found on disk".into();
+                    citation.reason = if required.is_empty() {
+                        "quote not found on disk".into()
+                    } else {
+                        format!("quote does not fall within symbol {symbol:?}")
+                    };
                     return;
                 };
                 citation.status = CitationStatus::Shifted;
@@ -195,7 +225,10 @@ impl GroundingFile {
                 start = lo;
             }
             citation.evidence = "quote".into();
-        } else if let Some((lo, hi)) = span {
+        } else if let Some((lo, hi)) = spans
+            .into_iter()
+            .min_by_key(|&(lo, hi)| (start > hi || lo > end, start.abs_diff(start.clamp(lo, hi))))
+        {
             if start <= hi && lo <= end {
                 citation.status = CitationStatus::Exact;
                 // Keep the cited lines as the anchor when the enclosing body

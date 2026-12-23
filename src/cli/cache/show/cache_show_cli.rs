@@ -1,13 +1,9 @@
+use super::cache_show_report::CacheShowReport;
 use crate::cli::output::CliOutput;
-use crate::paths::CACHE_DIR;
+use crate::paths::CacheHome;
 use arbitrary::Arbitrary;
 use eyre::Result;
 use facet::Facet;
-
-#[derive(Facet, Debug)]
-struct CacheShowReport {
-    path: String,
-}
 
 /// Show the cache path.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
@@ -16,10 +12,10 @@ pub struct CacheShowArgs;
 impl CacheShowArgs {
     /// # Errors
     ///
-    /// This function does not return any errors.
+    /// Returns an error if the cache directory cannot be resolved.
     pub fn invoke(self) -> Result<CliOutput> {
         Ok(CliOutput::facet(CacheShowReport {
-            path: CACHE_DIR.display().to_string(),
+            path: CacheHome::resolve()?.display().to_string(),
         }))
     }
 }

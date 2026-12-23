@@ -1,5 +1,9 @@
+use super::focus_pack::head;
+use super::working_diff::filter_supplied_diff;
+use super::working_diff::hunk;
 use super::working_diff::include;
 use super::working_diff::paths;
+use super::working_diff::unified_path;
 use crate::domain::RootSet;
 use crate::packer::MAX_FILE_BYTES;
 use crate::packer::T3;
@@ -10,26 +14,27 @@ use crate::packer::render_file;
 use crate::verify::GroundingVerifier;
 use regex::Regex;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::fs;
 use std::sync::LazyLock;
 use teamy_cancellation::CancellationScope;
 
 const MAX_CHARS: usize = 180_000;
+const MAX_DIFF_CHARS: usize = 40_000;
 const END: &str = "</focus_pack>\n";
 
 #[derive(Debug)]
 pub(super) struct VerifyPack {
     pub text: String,
     pub tests: Vec<String>,
+    pub verifier: GroundingVerifier,
+    pub warnings: Vec<String>,
 }
 
 type Hunks = BTreeMap<String, Vec<(usize, usize)>>;
 
 fn edits(diff: &str) -> (Vec<String>, Hunks) {
-    static HUNK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@").expect("hunk header")
-    });
     let mut order = Vec::new();
     let mut hunks = Hunks::new();
     let mut current = None;
@@ -37,11 +42,7 @@ fn edits(diff: &str) -> (Vec<String>, Hunks) {
         if line.starts_with("diff --git ") || line.starts_with("+++ ") {
             current = paths(line)
                 .map(|(_, to)| to)
-                .or_else(|| {
-                    line.strip_prefix("+++ ")
-                        .map(|s| s.trim_matches('"'))
-                        .map(|s| s.strip_prefix("b/").unwrap_or(s))
-                })
+                .or_else(|| line.strip_prefix("+++ ").map(unified_path))
                 .filter(|s| include(s) && *s != "/dev/null");
             if let Some(path) = current
                 && !hunks.contains_key(path)
@@ -50,20 +51,13 @@ fn edits(diff: &str) -> (Vec<String>, Hunks) {
                 hunks.insert(path.to_owned(), vec![]);
             }
         } else if let Some(path) = current
-            && let Some(m) = HUNK.captures(line)
-            && let Ok(start) = m[1].parse::<usize>()
+            && let Some((_, start, count)) = hunk(line)
+            && let Some(spans) = hunks.get_mut(path)
         {
-            let count = m
-                .get(2)
-                .and_then(|s| s.as_str().parse::<usize>().ok())
-                .unwrap_or(1)
-                .max(1);
-            if let Some(spans) = hunks.get_mut(path) {
-                spans.push((
-                    start.saturating_sub(120).max(1),
-                    start.saturating_add(count).saturating_add(120),
-                ));
-            }
+            spans.push((
+                start.saturating_sub(120).max(1),
+                start.saturating_add(count.max(1)).saturating_add(120),
+            ));
         }
     }
     (order, hunks)
@@ -107,7 +101,7 @@ fn render(
     path: &str,
     hunks: &Hunks,
     remaining: usize,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let (resolved, label) = verifier.resolve(path)?;
     if !include(&label) || resolved.metadata().ok()?.len() > MAX_FILE_BYTES as u64 {
         return None;
@@ -132,25 +126,38 @@ fn render(
             rendered = format!("{body}\n</file>\n");
         }
     }
-    Some(rendered)
+    Some((label, rendered))
 }
 
 impl VerifyPack {
-    pub(super) fn build(roots: RootSet, diff: &str, c: &CancellationScope) -> eyre::Result<Self> {
+    pub(super) fn build(
+        roots: RootSet,
+        diff: &str,
+        mut warnings: Vec<String>,
+        c: &CancellationScope,
+    ) -> eyre::Result<Self> {
         static DEFINITION: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?m)^(?:\+.*?|@@ .*? @@\s*(?:async\s+)?)\b(?:def|class|fn|func|function)\s+([A-Za-z_]\w*)").expect("symbol expression")
         });
+        c.bail_if_cancelled()?;
+        let (diff, omitted) = filter_supplied_diff(diff, &roots);
+        if !omitted.is_empty() {
+            warnings.push(format!(
+                "Filtered {} excluded or unrecognized file sections",
+                omitted.len()
+            ));
+        }
         let verifier = GroundingVerifier::new(roots);
-        let (files, hunks) = edits(diff);
+        let (files, hunks) = edits(&diff);
         let symbols = DEFINITION
-            .captures_iter(diff)
+            .captures_iter(&diff)
             .map(|m| m[1].to_owned())
             .collect::<Vec<_>>();
         let source = files
             .into_iter()
             .filter(|f| classify(f) != T3)
             .collect::<Vec<_>>();
-        let tests = verifier.related_tests(&symbols, &source, 10);
+        let tests = verifier.related_tests(&symbols, &source, 10, c)?;
         let mut paths = source;
         let mut added = 0;
         for test in &tests {
@@ -163,27 +170,42 @@ impl VerifyPack {
                 }
             }
         }
-        let safe = redact_secrets(diff)
-            .0
-            .chars()
-            .take(40_000)
-            .collect::<String>();
+        let safe = head(&diff, MAX_DIFF_CHARS);
+        if safe.len() < diff.len() {
+            warnings.push(format!(
+                "Unified diff truncated to {MAX_DIFF_CHARS} characters"
+            ));
+        }
         let mut text = format!(
             "<focus_pack mode=\"verify_change\">\n<unified_diff>\n{safe}\n</unified_diff>\n"
         );
-        let mut remaining = MAX_CHARS - text.chars().count() - END.len();
+        if !warnings.is_empty() {
+            let disclosure = attr(&redact_secrets(&warnings.join("\n")).0);
+            writeln!(
+                text,
+                "<coverage_warnings>\n{disclosure}\n</coverage_warnings>"
+            )?;
+        }
+        let mut remaining = MAX_CHARS.saturating_sub(text.chars().count() + END.len());
+        let mut allowed = BTreeSet::new();
         for path in paths {
             c.bail_if_cancelled()?;
             if remaining < 2_000 {
                 break;
             }
-            if let Some(file) = render(&verifier, &path, &hunks, remaining) {
-                remaining -= file.chars().count();
+            if let Some((label, file)) = render(&verifier, &path, &hunks, remaining) {
+                allowed.insert(label);
+                remaining = remaining.saturating_sub(file.chars().count());
                 text.push_str(&file);
             }
         }
         text.push_str(END);
-        Ok(Self { text, tests })
+        Ok(Self {
+            text,
+            tests,
+            verifier: verifier.with_allowed_files(allowed),
+            warnings,
+        })
     }
 }
 

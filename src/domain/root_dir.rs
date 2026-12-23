@@ -3,6 +3,13 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 
+/// Canonicalize both sides with the same Windows verbatim prefix, including long paths.
+pub(crate) fn canonical_within(base: &Path, candidate: &Path) -> Option<PathBuf> {
+    let base = std::fs::canonicalize(base).ok()?;
+    let candidate = std::fs::canonicalize(candidate).ok()?;
+    candidate.starts_with(base).then_some(candidate)
+}
+
 #[derive(facet::Facet, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[facet(transparent)]
 pub struct RootDir(PathBuf);
@@ -36,6 +43,20 @@ impl RootDir {
     pub fn as_path(&self) -> &Path {
         &self.0
     }
+}
+
+#[test]
+fn containment_uses_the_resolved_path() -> eyre::Result<()> {
+    let d = tempfile::tempdir()?;
+    let base = d.path().join("repo");
+    std::fs::create_dir(&base)?;
+    assert_eq!(
+        canonical_within(&base, &base),
+        Some(std::fs::canonicalize(&base)?)
+    );
+    assert_eq!(canonical_within(&base, &base.join("..")), None);
+    assert_eq!(canonical_within(&base, &base.join("missing")), None);
+    Ok(())
 }
 
 #[test]

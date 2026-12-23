@@ -60,6 +60,7 @@ pub const SECRET_NAME_GLOBS: &[&str] = &[
     ".netrc",
     "*.keystore",
     "*.jks",
+    "*.har",
 ];
 pub const SECRET_NAME_ALLOW: &[&str] =
     &[".env.example", ".env.sample", ".env.template", ".env.dist"];
@@ -106,7 +107,7 @@ pub const CODE_EXTS: &[&str] = &[
     ".gql",
 ];
 pub const DATA_EXTS: &[&str] = &[
-    ".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".svg", ".geojson", ".har",
+    ".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".svg", ".geojson",
 ];
 use globset::Glob;
 use globset::GlobSet;
@@ -138,22 +139,35 @@ pub(crate) fn skip_reason(path: &str) -> Option<&'static str> {
         LazyLock::new(|| globs(SECRET_NAME_GLOBS).expect("valid secret globs"));
     let mut parts = path.rsplit('/');
     let name = parts.next()?;
-    if parts.any(|p| ALWAYS_SKIP_DIRS.contains(&p)) {
+    let lower = name.to_ascii_lowercase();
+    if parts.any(|p| ALWAYS_SKIP_DIRS.contains(&p.to_ascii_lowercase().as_str())) {
         Some("skip_dir")
-    } else if LOCKFILES.contains(&name) {
+    } else if LOCKFILES.iter().any(|l| l.eq_ignore_ascii_case(name)) {
         Some("lockfile")
-    } else if !SECRET_NAME_ALLOW.contains(&name) && SECRETS.is_match(name) {
+    } else if !SECRET_NAME_ALLOW.contains(&lower.as_str()) && SECRETS.is_match(&lower) {
         Some("secret_filename")
     } else if BINARY_EXTS.contains(&extension(path).as_str()) {
         Some("binary_ext")
     } else if [".min.js", ".min.css", ".map"]
         .iter()
-        .any(|s| name.ends_with(s))
+        .any(|s| lower.ends_with(s))
     {
         Some("minified")
     } else {
         None
     }
+}
+
+#[test]
+fn skips_are_case_insensitive_and_http_archives_are_secrets() {
+    for file in [".ENV.local", "id_RSA", "a/B.KEY", "trace.har", "trace.HAR"] {
+        assert_eq!(skip_reason(file), Some("secret_filename"), "{file}");
+    }
+    assert_eq!(skip_reason(".ENV.Example"), None);
+    assert_eq!(skip_reason(".GIT/config"), Some("skip_dir"));
+    assert_eq!(skip_reason("cArGo.LOCK"), Some("lockfile"));
+    assert_eq!(skip_reason("app.MIN.JS"), Some("minified"));
+    assert_eq!(skip_reason("app.MaP"), Some("minified"));
 }
 
 #[must_use]

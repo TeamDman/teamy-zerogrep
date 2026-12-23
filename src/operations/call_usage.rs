@@ -1,3 +1,4 @@
+use crate::session::SessionStats;
 use crate::subq::SavantResult;
 use facet::Facet;
 
@@ -27,6 +28,18 @@ impl From<&SavantResult> for CallUsage {
             ttft_s: result.ttft_s,
             cost_usd: result.cost_usd,
             uncached_equivalent_usd: result.uncached_equivalent_usd,
+        }
+    }
+}
+
+impl From<&CallUsage> for SessionStats {
+    fn from(usage: &CallUsage) -> Self {
+        Self {
+            calls: 1,
+            prompt_tokens: usage.prompt_tokens,
+            cached_tokens: usage.cached_tokens,
+            completion_tokens: usage.completion_tokens,
+            cost_usd: usage.cost_usd,
         }
     }
 }

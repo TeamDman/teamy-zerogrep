@@ -1,5 +1,6 @@
 use std::env;
 use std::fmt::Arguments;
+use std::io::Write;
 use std::process::Command;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -12,12 +13,8 @@ fn main() {
 }
 
 /// Cargo consumes these stdout instructions before the runtime logger exists.
-#[expect(
-    clippy::disallowed_macros,
-    reason = "Build-script stdout is Cargo's instruction protocol, not runtime logging"
-)]
 fn cargo_instruction(instruction: Arguments<'_>) {
-    println!("cargo:{instruction}");
+    writeln!(std::io::stdout().lock(), "cargo:{instruction}").expect("write Cargo instruction");
 }
 
 /// Re-run the build script when normal binary inputs change so embedded build metadata stays fresh.
@@ -50,8 +47,9 @@ fn add_git_metadata() {
         git_output(&["describe", "--tags", "--exact-match"])
             .unwrap_or_else(|| "detached".to_string())
     });
-    let repository = git_output(&["remote", "get-url", "origin"])
-        .or_else(|| env::var("CARGO_PKG_REPOSITORY").ok())
+    let repository = env::var("CARGO_PKG_REPOSITORY")
+        .ok()
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string());
     let dirty = match git_output_allow_empty(&["status", "--short", "--untracked-files=no"]) {
         Some(status) if status.is_empty() => "clean",
@@ -67,10 +65,6 @@ fn add_git_metadata() {
 
 /// Re-run the build script when the current git metadata changes.
 fn add_git_metadata_inputs() {
-    if let Some(git_config_path) = git_output(&["rev-parse", "--git-path", "config"]) {
-        cargo_instruction(format_args!("rerun-if-changed={git_config_path}"));
-    }
-
     if let Some(head_path) = git_output(&["rev-parse", "--git-path", "HEAD"]) {
         cargo_instruction(format_args!("rerun-if-changed={head_path}"));
     }

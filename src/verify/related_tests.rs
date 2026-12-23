@@ -1,11 +1,12 @@
 use super::grounding_file::GroundingFile;
-use super::grounding_verifier::within;
 use crate::domain::RootSet;
+use crate::domain::canonical_within;
 use crate::index::outline_file;
 use crate::packer::ALWAYS_SKIP_DIRS;
 use crate::packer::T3;
 use crate::packer::classify;
 use crate::packer::extension;
+use crate::packer::globs;
 use crate::packer::skip_reason;
 use ignore::WalkBuilder;
 use regex::Regex;
@@ -13,39 +14,54 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
+use teamy_cancellation::CancellationScope;
 
-fn tests(roots: &RootSet) -> BTreeMap<String, String> {
+fn tests(roots: &RootSet, c: &CancellationScope) -> eyre::Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     for root in roots.as_slice() {
+        c.bail_if_cancelled()?;
         let base = root.path.as_path();
-        if !base.is_absolute() {
-            continue;
-        }
+        eyre::ensure!(base.is_absolute(), "invalid test root {}", base.display());
+        let exclude = globs(&root.exclude_globs)?;
         let walker = WalkBuilder::new(base)
-            .parents(false)
+            .parents(true)
+            .require_git(false)
             .git_global(false)
             .filter_entry(|e| {
-                let name = e.file_name().to_str().unwrap_or_default();
-                e.depth() == 0 || (!ALWAYS_SKIP_DIRS.contains(&name) && name != "vendor")
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                e.depth() == 0 || (!ALWAYS_SKIP_DIRS.contains(&name.as_str()) && name != "vendor")
             })
             .build();
-        for entry in walker.flatten() {
+        for entry in walker {
+            c.bail_if_cancelled()?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot walk related test path");
+                    continue;
+                }
+            };
+            if let Some(error) = entry.error() {
+                tracing::warn!(%error, "cannot load related test ignore rules");
+            }
             if !entry.file_type().is_some_and(|t| t.is_file()) || entry.file_name() == "conftest.py"
             {
                 continue;
             }
             let Some(rel) = entry.path().strip_prefix(base).ok().and_then(Path::to_str) else {
+                tracing::warn!(path = %entry.path().display(), "invalid related test path");
                 continue;
             };
             let rel = rel.replace('\\', "/");
             if skip_reason(&rel).is_some()
+                || exclude.is_match(&rel)
                 || (classify(&rel) != T3
                     && !rel.ends_with("_test.rs")
                     && !rel.ends_with("_tests.rs"))
             {
                 continue;
             }
-            if let Some(path) = within(root, &rel)
+            if let Some(path) = canonical_within(base, entry.path())
                 && let Some(raw) = GroundingFile::read_redacted(&path)
                 && !raw.is_empty()
             {
@@ -53,7 +69,7 @@ fn tests(roots: &RootSet) -> BTreeMap<String, String> {
             }
         }
     }
-    files
+    Ok(files)
 }
 
 fn identifiers<'a>(values: impl Iterator<Item = &'a str>, limit: usize) -> Vec<&'a str> {
@@ -68,7 +84,8 @@ fn select_symbols(
     symbols: &[String],
     files: &BTreeMap<String, String>,
     allow_common: bool,
-) -> Vec<(Regex, usize)> {
+    c: &CancellationScope,
+) -> eyre::Result<Vec<(Regex, usize)>> {
     let terms = identifiers(
         symbols
             .iter()
@@ -79,21 +96,25 @@ fn select_symbols(
             .filter(|s| !s.starts_with("__") && s.len() <= 512),
         12,
     );
-    let mut ranked = terms
-        .into_iter()
-        .filter_map(|s| {
-            let re = Regex::new(&format!(r"\b{}\b", regex::escape(s))).ok()?;
-            let df = files.values().filter(|text| re.is_match(text)).count();
-            (df > 0).then_some((re, df))
-        })
-        .collect::<Vec<_>>();
+    let mut ranked = Vec::new();
+    for term in terms {
+        let re = Regex::new(&format!(r"\b{}\b", regex::escape(term)))?;
+        let mut df = 0;
+        for text in files.values() {
+            c.bail_if_cancelled()?;
+            df += usize::from(re.is_match(text));
+        }
+        if df > 0 {
+            ranked.push((re, df));
+        }
+    }
     let max_df = (files.len() / 4).max(3);
     if allow_common && ranked.iter().all(|(_, df)| *df > max_df) {
         ranked.truncate(3);
     } else {
         ranked.retain(|(_, df)| *df <= max_df);
     }
-    ranked
+    Ok(ranked)
 }
 
 pub(super) fn rank(
@@ -101,7 +122,9 @@ pub(super) fn rank(
     symbols: &[String],
     edited: &[String],
     limit: usize,
-) -> Vec<String> {
+    c: &CancellationScope,
+) -> eyre::Result<Vec<String>> {
+    c.bail_if_cancelled()?;
     let stems = identifiers(
         edited
             .iter()
@@ -110,12 +133,13 @@ pub(super) fn rank(
         6,
     );
     if limit == 0 || (symbols.is_empty() && stems.is_empty()) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let files = tests(roots);
-    let terms = select_symbols(symbols, &files, stems.is_empty());
+    let files = tests(roots, c)?;
+    let terms = select_symbols(symbols, &files, stems.is_empty(), c)?;
     let mut scored = Vec::new();
     for (path, text) in &files {
+        c.bail_if_cancelled()?;
         let matched = terms
             .iter()
             .filter(|(pat, _)| pat.is_match(text))
@@ -137,6 +161,7 @@ pub(super) fn rank(
                 .iter()
                 .filter(|f| f.name().starts_with("test_"))
             {
+                c.bail_if_cancelled()?;
                 let body = lines[unit.start - 1..unit.end.min(lines.len())].join("\n");
                 let score = 3 * matched
                     .iter()
@@ -157,8 +182,9 @@ pub(super) fn rank(
         }
     }
     scored.sort();
+    c.bail_if_cancelled()?;
     let mut counts = BTreeMap::new();
-    scored
+    Ok(scored
         .into_iter()
         .filter_map(|(_, name, path)| {
             let count = counts.entry(path).or_insert(0);
@@ -166,5 +192,5 @@ pub(super) fn rank(
             (*count <= 3).then_some(name)
         })
         .take(limit)
-        .collect()
+        .collect())
 }

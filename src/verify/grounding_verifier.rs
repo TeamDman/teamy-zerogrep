@@ -5,21 +5,30 @@ use super::VerifiedCitation;
 use super::grounding_file::GroundingFile;
 use super::related_tests;
 use crate::domain::NamedRoot;
+use crate::domain::RootDir;
 use crate::domain::RootSet;
+use crate::domain::canonical_within;
+use crate::packer::globs;
 use crate::packer::skip_reason;
+use globset::GlobSet;
+use ignore::gitignore::GitignoreBuilder;
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::LazyLock;
+use teamy_cancellation::CancellationScope;
 
 /// A verifier shares its hydration budget across the findings of one answer.
 #[derive(Debug)]
 pub struct GroundingVerifier {
     roots: RootSet,
+    excludes: BTreeMap<RootDir, GlobSet>,
+    allowed_files: Option<BTreeSet<String>>,
     pub shift_window: usize,
     pub context_lines: usize,
     pub max_snippet_tokens: usize,
@@ -28,33 +37,95 @@ pub struct GroundingVerifier {
     used_chars: usize,
 }
 
-fn secret(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|p| p.to_str())
-        .is_none_or(|name| skip_reason(&name.to_ascii_lowercase()) == Some("secret_filename"))
+// Match each component from the repository down. A negation inside an
+// ignored directory cannot make its children visible to the scanner.
+fn ignored(base: &Path, path: &Path) -> eyre::Result<bool> {
+    let mut dirs = Vec::new();
+    for dir in path.ancestors().skip(1) {
+        dirs.push(dir);
+        // A nested checkout may itself be excluded by the selected root.
+        if base.starts_with(dir) && dir.join(".git").try_exists()? {
+            break;
+        }
+    }
+    let mut matchers = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        let file = dir.join(".gitignore");
+        if file.try_exists()? {
+            let mut builder = GitignoreBuilder::new(dir);
+            if let Some(error) = builder.add(file) {
+                return Err(error.into());
+            }
+            matchers.push(builder.build()?);
+        }
+        let child = dirs.last().copied().unwrap_or(path);
+        for matcher in matchers.iter().rev() {
+            let matched = matcher.matched(child.strip_prefix(matcher.path())?, child != path);
+            if matched.is_ignore() {
+                return Ok(true);
+            }
+            if matched.is_whitelist() {
+                break;
+            }
+        }
+    }
+    Ok(false)
 }
 
-pub(super) fn within(root: &NamedRoot, rel: &str) -> Option<PathBuf> {
+fn eligible(base: &Path, rel: &str, exclude: &GlobSet) -> bool {
+    if skip_reason(rel).is_some() || exclude.is_match(rel) {
+        return false;
+    }
+    match ignored(base, &base.join(rel)) {
+        Ok(ignored) => !ignored,
+        Err(error) => {
+            tracing::warn!(%error, rel, "cannot verify ignore rules, rejecting file");
+            false
+        }
+    }
+}
+
+pub(super) fn within(root: &NamedRoot, rel: &str, exclude: &GlobSet) -> Option<PathBuf> {
     let path = Path::new(rel);
     let base = root.path.as_path();
     if !base.is_absolute()
         || rel.contains(':')
-        || secret(path)
         || path
             .components()
             .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
     {
         return None;
     }
-    let candidate = dunce::canonicalize(base.join(path)).ok()?;
-    (candidate.starts_with(base) && !secret(&candidate) && candidate.is_file()).then_some(candidate)
+    let candidate = canonical_within(base, &base.join(path))?;
+    let resolved = candidate
+        .strip_prefix(fs::canonicalize(base).ok()?)
+        .ok()?
+        .to_str()?
+        .replace('\\', "/");
+    (candidate.is_file()
+        && eligible(base, rel, exclude)
+        && (rel == resolved || eligible(base, &resolved, exclude)))
+    .then_some(candidate)
 }
 
 impl GroundingVerifier {
     #[must_use]
     pub fn new(roots: RootSet) -> Self {
+        let mut excludes = BTreeMap::new();
+        for root in roots.as_slice() {
+            match globs(&root.exclude_globs) {
+                Ok(set) => {
+                    excludes.insert(root.path.clone(), set);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, root = %root.path.as_path().display(), "invalid exclusions, rejecting files from root");
+                }
+            }
+        }
         Self {
             roots,
+            excludes,
+            allowed_files: None,
             shift_window: 25,
             context_lines: 20,
             max_snippet_tokens: 6_000,
@@ -62,6 +133,12 @@ impl GroundingVerifier {
             seen_spans: BTreeSet::new(),
             used_chars: 0,
         }
+    }
+
+    #[must_use]
+    pub fn with_allowed_files(mut self, files: BTreeSet<String>) -> Self {
+        self.allowed_files = Some(files);
+        self
     }
 
     // Select the literal file first. A rejected symlink must never be reinterpreted
@@ -104,7 +181,7 @@ impl GroundingVerifier {
             let stripped = rel.strip_prefix("a/").or_else(|| rel.strip_prefix("b/"))?;
             self.literal(stripped)
         })?;
-        let path = within(root, rest)?;
+        let path = within(root, rest, self.excludes.get(&root.path)?)?;
         Some((path, format!("{}{rest}", root.snapshot_prefix)))
     }
 
@@ -130,6 +207,15 @@ impl GroundingVerifier {
             .or_insert_with_key(|p| GroundingFile::read(p, &v.file));
         if let Some(file) = file {
             file.verify(&mut v, self.shift_window);
+            if v.evidence == "range_only"
+                && self
+                    .allowed_files
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(&v.file))
+            {
+                v.status = CitationStatus::Ungrounded;
+                v.reason = "range-only citation targets file outside packed context".into();
+            }
         } else {
             v.reason = "file unreadable or binary".into();
         }
@@ -138,6 +224,9 @@ impl GroundingVerifier {
 
     #[must_use]
     pub fn snippet(&self, v: &VerifiedCitation) -> Option<String> {
+        if v.status == CitationStatus::Ungrounded {
+            return None;
+        }
         let (path, canonical) = self.resolve(&v.file)?;
         let file = GroundingFile::read(&path, &canonical)?;
         let (lo, hi) = file.bounds(v, self.context_lines, self.max_snippet_lines)?;
@@ -222,13 +311,15 @@ impl GroundingVerifier {
         })
     }
 
-    #[must_use]
+    /// # Errors
+    /// Reports cancellation and invalid root exclusions.
     pub fn related_tests(
         &self,
         symbols: &[String],
         edited_files: &[String],
         limit: usize,
-    ) -> Vec<String> {
-        related_tests::rank(&self.roots, symbols, edited_files, limit)
+        c: &CancellationScope,
+    ) -> eyre::Result<Vec<String>> {
+        related_tests::rank(&self.roots, symbols, edited_files, limit, c)
     }
 }

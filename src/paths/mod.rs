@@ -1,8 +1,10 @@
 mod app_home;
 mod cache;
+mod clean_result;
 
 pub use app_home::*;
 pub use cache::*;
+pub use clean_result::*;
 
 pub const APP_HOME_ENV_VAR: &str = "TEAMY_ZEROGREP_HOME_DIR";
 pub const APP_HOME_DIR_NAME: &str = "teamy-zerogrep";

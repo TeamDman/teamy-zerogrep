@@ -20,6 +20,7 @@ use crate::packer::pack;
 use crate::packer::parse_snapshot_files;
 use crate::packer::scan_repo;
 use crate::packer::wrap_base_snapshot;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use teamy_cancellation::CancellationScope;
 
@@ -69,6 +70,7 @@ impl RepoRamSession {
                 config,
                 stats,
                 prefix_sha256: result.base_sha256.clone(),
+                warmed_prefix_sha256: None,
                 base_sha256: result.base_sha256,
                 prompt_version: PROMPT_VERSION.clone(),
                 manifest: result.manifest,
@@ -142,26 +144,9 @@ impl RepoRamSession {
         });
         messages
     }
-    fn delta_tokens(&self) -> usize {
-        self.state.deltas.iter().map(|d| d.tokens).sum()
-    }
     #[must_use]
     pub fn status(&self) -> SessionStatus {
-        let s = &self.state;
-        SessionStatus {
-            session_id: s.session_id.clone(),
-            roots: s.config.roots.clone(),
-            base_sha256: s.base_sha256.clone(),
-            prefix_sha256: s.prefix_sha256.clone(),
-            prompt_cache_key: self.prompt_cache_key().as_str().into(),
-            prompt_version_matches: s.prompt_version == *PROMPT_VERSION,
-            base_tokens: s.manifest.est_tokens,
-            delta_count: s.deltas.len(),
-            delta_tokens: self.delta_tokens(),
-            calls: s.stats.calls,
-            warmed: s.stats.calls > 0,
-            needs_compaction: s.needs_compaction,
-        }
+        self.state.status()
     }
     /// # Errors
     /// Propagates storage errors.
@@ -205,8 +190,15 @@ impl RepoRamSession {
     ) -> eyre::Result<bool> {
         let mut current = Files::new();
         let mut owners = Files::new();
+        let mut unreadable_paths = BTreeMap::new();
         for root in roots {
-            let (files, _) = scan_repo(root, self.state.config.max_data_file_bytes, c)?;
+            let (files, report) = scan_repo(root, self.state.config.max_data_file_bytes, c)?;
+            if !report.unreadable_paths.is_empty() {
+                unreadable_paths.insert(
+                    root.alias.as_str(),
+                    report.unreadable_paths.into_iter().collect::<BTreeSet<_>>(),
+                );
+            }
             for (path, text) in files {
                 eyre::ensure!(
                     owners
@@ -238,6 +230,21 @@ impl RepoRamSession {
             let text = current
                 .get(&path)
                 .map(|s| s.strip_suffix('\n').unwrap_or(s));
+            if text.is_none()
+                && let Some(owner) = self.state.owners.get(&path)
+                && removed.is_none_or(|alias| alias.as_str() != owner)
+                && let Some(unreadable) = unreadable_paths.get(owner.as_str())
+                && (unreadable.contains(&path)
+                    || unreadable.contains("")
+                    || path
+                        .match_indices('/')
+                        .any(|(i, _)| unreadable.contains(&path[..=i])))
+            {
+                tracing::warn!(
+                    "preserving previously tracked file after transient read error: {path}"
+                );
+                continue;
+            }
             let new_hash = text.map(hash);
             if let Some(owner) = owners.remove(&path) {
                 self.state.owners.insert(path.clone(), owner);
@@ -270,17 +277,34 @@ impl RepoRamSession {
         };
         delta.tokens = self.store.counter.count(&delta.render());
         self.state.deltas.push(delta);
-        self.state.needs_compaction |= self.delta_tokens() > COMPACTION_THRESHOLD_TOKENS
+        self.state.needs_compaction |= self.state.delta_tokens() > COMPACTION_THRESHOLD_TOKENS
             || self.state.deltas.len() > COMPACTION_MAX_DELTAS;
         Ok(true)
     }
+    fn check_budget(&self) -> eyre::Result<()> {
+        let required = self
+            .state
+            .manifest
+            .est_tokens
+            .saturating_add(self.state.delta_tokens());
+        let max_tokens = self.state.config.max_tokens.get();
+        if required > max_tokens as usize {
+            return Err(PackBudgetError {
+                required,
+                max_tokens,
+            }
+            .into());
+        }
+        Ok(())
+    }
     /// # Errors
-    /// Reports cancellation, scan and persistence failures.
+    /// Reports cancellation, scan, token budget and persistence failures.
     pub fn refresh(&mut self, c: &CancellationScope) -> eyre::Result<bool> {
         let mut next = self.clone();
         if !next.append(self.state.config.roots.as_slice(), None, c)? {
             return Ok(false);
         }
+        next.check_budget()?;
         self.install(next, c)?;
         Ok(true)
     }
@@ -323,19 +347,11 @@ impl RepoRamSession {
         let mut roots = self.state.config.roots.as_slice().to_vec();
         roots.push(root.clone());
         next.state.config.roots = RootSet::new(roots)?;
-        if repack || self.state.stats.calls == 0 {
+        if repack || !self.status().warmed {
             next = next.repacked(c)?;
         } else {
             next.append(&[root], None, c)?;
-            let required = next.state.manifest.est_tokens + next.delta_tokens();
-            let max_tokens = next.state.config.max_tokens.get();
-            if required > max_tokens as usize {
-                return Err(PackBudgetError {
-                    required,
-                    max_tokens,
-                }
-                .into());
-            }
+            next.check_budget()?;
         }
         self.install(next, c)
     }
@@ -356,7 +372,7 @@ impl RepoRamSession {
             .ok_or_else(|| eyre::eyre!("unknown root alias {}", alias.as_str()))?;
         roots.remove(index);
         next.state.config.roots = RootSet::new(roots)?;
-        if repack || self.state.stats.calls == 0 {
+        if repack || !self.status().warmed {
             next = next.repacked(c)?;
         } else {
             next.append(&[], Some(alias), c)?;

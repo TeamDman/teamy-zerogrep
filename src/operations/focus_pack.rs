@@ -3,6 +3,7 @@ use crate::packer::attr;
 use crate::packer::render_file;
 use crate::packer::render_tree;
 use crate::session::Message;
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 const FOCUS_SYSTEM_PROMPT: &str = r#"You are ZeroGrep Focus, a read-only analysis co-processor for a coding agent.
@@ -53,6 +54,7 @@ pub(super) fn limited_file(text: &str, limit: usize) -> String {
 #[derive(Debug)]
 pub(crate) struct FocusPack {
     pub(crate) text: String,
+    pub(crate) files: BTreeSet<String>,
 }
 
 impl FocusPack {
@@ -80,6 +82,7 @@ impl FocusPack {
         let mut remaining = limit.saturating_sub(text.chars().count() + 80);
         // When the leaders are huge, reserve room to show at least six of them.
         let minimum = 6.min(ranked.len()).min(max_files);
+        let mut files = BTreeSet::new();
         let mut full = 0;
         let mut rest = Vec::new();
         for path in ranked {
@@ -124,6 +127,7 @@ impl FocusPack {
                 text.push_str(shown);
             }
             remaining = remaining.saturating_sub(text[start..].chars().count());
+            files.insert(path.clone());
             full += 1;
         }
         text.push_str("</ranked_files>\n<outlines>\n");
@@ -146,7 +150,7 @@ impl FocusPack {
             }
         }
         text.push_str("</outlines>\n</focus_pack>");
-        Self { text }
+        Self { text, files }
     }
 
     pub(crate) fn messages(&self, query: &str) -> Vec<Message> {
@@ -192,5 +196,6 @@ mod tests {
         assert_eq!(pack.text.matches("</file>").count(), 2);
         let small = FocusPack::with_budget(&view, &order, 10_000, 1);
         assert!(small.text.contains("<outline path=\"dep/api.rs\""));
+        assert_eq!(small.files, BTreeSet::from(["app/main.rs".into()]));
     }
 }

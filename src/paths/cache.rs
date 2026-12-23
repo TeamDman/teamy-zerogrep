@@ -1,24 +1,12 @@
+use super::CleanResult;
 use directories_next::ProjectDirs;
 use eyre::bail;
-use facet::Facet;
+use eyre::ensure;
 use std::env;
 use std::fs;
 use std::ops::Deref;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::LazyLock;
-use tracing::warn;
-
-/// The cache home directory for rebuildable snapshots, sessions, and telemetry.
-/// This MUST NOT be used within functions outside of a top-level resolution function; any function relying on
-/// a [`CacheHome`] must take it as a parameter to ensure testing is straightforward.
-pub static CACHE_DIR: LazyLock<CacheHome> = LazyLock::new(|| match CacheHome::resolve() {
-    Ok(c) => c,
-    Err(e) => {
-        warn!("Failed to resolve cache home: {}", e);
-        CacheHome(env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-    }
-});
 
 /// Helper that resolves the application cache directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +21,12 @@ impl CacheHome {
     ///
     /// This function will return an error if the cache directory cannot be determined.
     pub fn resolve() -> eyre::Result<CacheHome> {
-        if let Ok(override_dir) = env::var(super::APP_CACHE_ENV_VAR) {
+        if let Some(override_dir) = env::var_os(super::APP_CACHE_ENV_VAR) {
+            ensure!(
+                !override_dir.to_string_lossy().trim().is_empty(),
+                "{} must name a cache directory",
+                super::APP_CACHE_ENV_VAR
+            );
             return Ok(CacheHome(PathBuf::from(override_dir)));
         }
         if let Some(project_dirs) = ProjectDirs::from("", "TeamDman", super::APP_CACHE_DIR_NAME) {
@@ -43,11 +36,11 @@ impl CacheHome {
         }
     }
 
-    /// Clean all entries inside this cache directory.
+    /// Remove only recognized entries after inspecting the entire cache directory.
     ///
     /// # Errors
     ///
-    /// This function will return an error if removing files or directories fails.
+    /// Refuses filesystem roots, checkouts and unrelated entries. Propagates I/O failures.
     pub fn clean(&self) -> eyre::Result<CleanResult> {
         let cache_dir = self.0.as_path();
         let mut result = CleanResult {
@@ -55,14 +48,35 @@ impl CacheHome {
             entries_removed: 0,
         };
 
-        if !cache_dir.exists() {
+        if !cache_dir.try_exists()? {
             return Ok(result);
         }
 
-        for entry in fs::read_dir(cache_dir)? {
+        let canon = fs::canonicalize(cache_dir)?;
+        ensure!(
+            canon.parent().is_some(),
+            "refusing to clean a filesystem root"
+        );
+        ensure!(
+            !canon.join(".git").try_exists()?,
+            "refusing to clean Git checkout {}",
+            canon.display()
+        );
+
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&canon)? {
             let entry = entry?;
-            let path = entry.path();
-            let file_type = entry.file_type()?;
+            ensure!(
+                matches!(
+                    entry.file_name().to_str(),
+                    Some("sessions" | "calibration.json" | "locks" | ".teamy-zerogrep-cache")
+                ),
+                "refusing to clean unrecognized cache entry {}",
+                entry.path().display()
+            );
+            entries.push((entry.path(), entry.file_type()?));
+        }
+        for (path, file_type) in entries {
             if file_type.is_dir() {
                 fs::remove_dir_all(&path)?;
             } else {
@@ -71,8 +85,8 @@ impl CacheHome {
             result.entries_removed += 1;
         }
 
-        if fs::read_dir(cache_dir)?.next().is_none() {
-            fs::remove_dir(cache_dir)?;
+        if fs::read_dir(&canon)?.next().transpose()?.is_none() {
+            fs::remove_dir(&canon)?;
         }
 
         Ok(result)
@@ -93,32 +107,43 @@ impl Deref for CacheHome {
 ///
 /// This function will return an error if removing files or directories fails.
 pub fn clean_cache() -> eyre::Result<CleanResult> {
-    CACHE_DIR.clean()
-}
-
-/// Result of a cache clean operation.
-#[derive(Facet, Debug, Default, PartialEq, Eq)]
-pub struct CleanResult {
-    /// Cache directory path that was cleaned.
-    pub path: String,
-    /// Number of cache entries removed.
-    pub entries_removed: usize,
+    CacheHome::resolve()?.clean()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
-    use std::process;
+
+    #[test]
+    fn clean_refuses_checkout_before_touching_cache_entries() -> eyre::Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join(".git"))?;
+        let file = root.path().join("calibration.json");
+        fs::write(&file, "{}")?;
+        let error = CacheHome(root.path().into()).clean().unwrap_err();
+        assert!(error.to_string().contains("Git checkout"));
+        assert_eq!(fs::read_to_string(file)?, "{}");
+        Ok(())
+    }
+
+    #[test]
+    fn clean_preflights_every_entry_before_removing_anything() -> eyre::Result<()> {
+        let root = tempfile::tempdir()?;
+        let sessions = root.path().join("sessions");
+        fs::create_dir(&sessions)?;
+        let unrelated = root.path().join("work.txt");
+        fs::write(&unrelated, "preserve")?;
+        let error = CacheHome(root.path().into()).clean().unwrap_err();
+        assert!(error.to_string().contains("work.txt"));
+        assert_eq!(fs::read_to_string(unrelated)?, "preserve");
+        assert!(sessions.is_dir());
+        Ok(())
+    }
 
     #[test]
     fn clean_removes_files_and_nested_directories_in_isolated_cache() {
-        let unique = format!(
-            "teamy-zerogrep-cache-test-{}-{}",
-            process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        );
-        let root = env::temp_dir().join(unique);
+        let temp = tempfile::tempdir().expect("create cache fixture");
+        let root = temp.path().join("cache");
         let nested = root.join("sessions").join("demo");
         fs::create_dir_all(&nested).expect("create nested fixture");
         fs::write(nested.join("session.json"), b"{}").expect("write nested file");
@@ -129,5 +154,6 @@ mod tests {
 
         assert_eq!(report.entries_removed, 2);
         assert!(!root.exists());
+        assert_eq!(cache_home.clean().unwrap().entries_removed, 0);
     }
 }

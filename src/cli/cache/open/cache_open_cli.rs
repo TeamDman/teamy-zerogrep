@@ -1,5 +1,5 @@
 use crate::cli::output::CliOutput;
-use crate::paths::CACHE_DIR;
+use crate::paths::CacheHome;
 use arbitrary::Arbitrary;
 use eyre::Context;
 use eyre::Result;
@@ -16,10 +16,10 @@ impl CacheOpenArgs {
     /// This function will return an error if the cache directory cannot be created
     /// or the file manager cannot be launched.
     pub fn invoke(self) -> Result<CliOutput> {
-        fs::create_dir_all(CACHE_DIR.0.as_path())?;
-        open::that_detached(CACHE_DIR.0.as_path()).wrap_err_with(|| {
-            format!("Failed to open {} in file manager", CACHE_DIR.0.display())
-        })?;
+        let cache = CacheHome::resolve()?;
+        fs::create_dir_all(&cache.0)?;
+        open::that_detached(&cache.0)
+            .wrap_err_with(|| format!("Failed to open {} in file manager", cache.display()))?;
         Ok(CliOutput::none())
     }
 }

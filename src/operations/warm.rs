@@ -1,3 +1,4 @@
+use super::CallUsage;
 use super::WarmReport;
 use super::WarmRequest;
 use crate::credentials::AuthSessionStore;
@@ -35,11 +36,11 @@ pub async fn warm(
     let state_dir = request.state_dir;
     let effort = request.effort;
     let target = request.target;
-    let (mut session, ledger) = spawn_blocking(move || -> eyre::Result<_> {
+    let (store, session, ledger) = spawn_blocking(move || -> eyre::Result<_> {
         let store = SessionStore::new(&cache, state_dir.as_deref())?;
         let session = store.resolve_current(target, max_tokens, &scope)?;
         let ledger = store.ledger(&session.state.session_id);
-        Ok((session, ledger))
+        Ok((store, session, ledger))
     })
     .await??;
     let savant_request = SavantRequest {
@@ -67,17 +68,11 @@ pub async fn warm(
         "Savant did not acknowledge the snapshot"
     );
 
-    let stats = &mut session.state.stats;
-    stats.calls += 1;
-    stats.prompt_tokens += result.usage.prompt_tokens;
-    stats.cached_tokens += result.usage.cached_tokens;
-    stats.completion_tokens += result.usage.completion_tokens;
-    stats.cost_usd += result.cost_usd;
-    let session_status = spawn_blocking(move || -> eyre::Result<_> {
-        session.save()?;
-        Ok(session.status())
-    })
-    .await??;
+    let delta = (&CallUsage::from(&result)).into();
+    let id = session.state.session_id;
+    let prefix = session.state.prefix_sha256;
+    let session_status =
+        spawn_blocking(move || store.record_usage(&id, &delta, Some(&prefix))).await??;
     timer.finish();
     Ok(WarmReport {
         status: session_status,

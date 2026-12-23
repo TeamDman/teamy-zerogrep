@@ -3,8 +3,8 @@ use super::PROMPT_VERSION;
 use super::RepoRamSession;
 use super::SessionStateV1;
 use super::SessionStats;
+use super::SessionStatus;
 use super::atomic_write;
-use super::session_version_preflight::SessionVersionPreflight;
 use crate::domain::RootAlias;
 use crate::domain::RootSet;
 use crate::domain::SessionId;
@@ -16,10 +16,22 @@ use crate::packer::PackBudgetError;
 use crate::packer::PackConfig;
 use crate::packer::TokenCounter;
 use crate::paths::CacheHome;
+use eyre::WrapErr;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
+
+const SESSION_MARKER: &str = ".teamy-zerogrep-session";
+const SESSION_FILES: &[&str] = &[
+    "session.json",
+    "base_snapshot.txt",
+    "previous_snapshot.txt",
+    "ledger.jsonl",
+    ".gitignore",
+    SESSION_MARKER,
+];
 
 #[derive(Debug, Clone)]
 pub struct SessionStore {
@@ -108,15 +120,64 @@ impl SessionStore {
         }
         Ok(session)
     }
+    // Ownership and lock files must belong to the session, not point elsewhere.
+    fn regular_file_exists(path: &Path) -> eyre::Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                eyre::ensure!(
+                    meta.is_file(),
+                    "expected a regular file at {}",
+                    path.display()
+                );
+                Ok(true)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
     fn lock(dir: &Path) -> eyre::Result<fs::File> {
+        eyre::ensure!(
+            fs::symlink_metadata(dir)?.is_dir(),
+            "expected a session directory at {}",
+            dir.display()
+        );
+        let path = dir.join(".lock");
+        Self::regular_file_exists(&path)?;
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(dir.join(".lock"))?;
+            .open(path)?;
         lock.lock()?;
         Ok(lock)
+    }
+    fn lock_existing(dir: &Path, id: &SessionId) -> eyre::Result<fs::File> {
+        // Preflight before creating .lock in a directory supplied via --state-dir.
+        eyre::ensure!(
+            Self::is_session(dir, id)?,
+            "session '{}' does not exist",
+            id.as_str()
+        );
+        Self::lock(dir)
+    }
+    fn check_new_directory(dir: &Path) -> eyre::Result<()> {
+        eyre::ensure!(
+            !dir.join("session.json").try_exists()?,
+            "session already exists"
+        );
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            eyre::ensure!(
+                entry.file_type()?.is_file()
+                    && (name == ".lock"
+                        || name.to_str().is_some_and(|s| SESSION_FILES.contains(&s))),
+                "refusing to create a session over unrelated entry {}. Choose another session id or --state-dir",
+                entry.path().display()
+            );
+        }
+        Ok(())
     }
     pub(super) fn persist(
         &self,
@@ -125,50 +186,89 @@ impl SessionStore {
     ) -> eyre::Result<SnapshotSha256> {
         SessionId::new(s.state.session_id.as_str())?;
         let dir = self.path(&s.state.session_id);
-        let mut json = facet_json::to_string_pretty(&s.state)?;
-        json.push('\n');
-        fs::create_dir_all(&dir)?;
-        let _guard = Self::lock(&dir)?;
-
-        let meta = dir.join("session.json");
-        if let Some(expected) = expected {
-            let current = fs::read(&meta)?;
+        let json = s.state.metadata()?;
+        let _guard = if let Some(expected) = expected {
+            let guard = Self::lock_existing(&dir, &s.state.session_id)?;
+            let current = fs::read(dir.join("session.json"))?;
             eyre::ensure!(
                 &SnapshotSha256::of_bytes(&current) == expected,
                 "session changed on disk, reload before saving"
             );
+            guard
         } else {
-            eyre::ensure!(!meta.try_exists()?, "session already exists");
-        }
-        let base = dir.join("base_snapshot.txt");
-        let backup = dir.join("previous_snapshot.txt");
+            fs::create_dir_all(&dir)?;
+            // Reject unrelated directories without leaving .lock behind. Recheck
+            // under the lock in case another process created the session.
+            Self::check_new_directory(&dir)?;
+            let guard = Self::lock(&dir)?;
+            Self::check_new_directory(&dir)?;
+            guard
+        };
+        atomic_write(&dir.join(SESSION_MARKER), b"teamy-zerogrep-session-v1\n")?;
         fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(dir.join("ledger.jsonl"))?;
-        if !dir.join(".gitignore").exists() {
+        if !dir.join(".gitignore").try_exists()? {
             atomic_write(&dir.join(".gitignore"), b"*\n")?;
         }
-        let write_base =
-            !base.try_exists()? || s.saved_base_sha.as_ref() != Some(&s.state.base_sha256);
-        if write_base {
+        let write_base = !dir.join("base_snapshot.txt").try_exists()?
+            || s.saved_base_sha.as_ref() != Some(&s.state.base_sha256);
+        Self::commit_snapshot(&dir, json.as_bytes(), write_base.then_some(&s.body))?;
+        Ok(SnapshotSha256::of_bytes(json.as_bytes()))
+    }
+    fn commit_snapshot(dir: &Path, json: &[u8], body: Option<&str>) -> eyre::Result<()> {
+        let base = dir.join("base_snapshot.txt");
+        let backup = dir.join("previous_snapshot.txt");
+        let mut wrote_backup = false;
+        if let Some(body) = body {
             if base.try_exists()? {
                 atomic_write(&backup, &fs::read(&base)?)?;
+                wrote_backup = true;
             }
-            atomic_write(&base, s.body.as_bytes())?;
+            atomic_write(&base, body.as_bytes())?;
         }
-        if let Err(error) = atomic_write(&meta, json.as_bytes()) {
-            if backup.exists() {
+        if let Err(error) = atomic_write(&dir.join("session.json"), json) {
+            if wrote_backup {
                 fs::rename(backup, base)?;
             }
             return Err(error);
         }
-        if backup.exists()
-            && let Err(e) = fs::remove_file(backup)
+        Self::cleanup_backup(&backup);
+        Ok(())
+    }
+    fn cleanup_backup(path: &Path) {
+        if let Err(e) = fs::remove_file(path)
+            && e.kind() != ErrorKind::NotFound
         {
-            tracing::warn!("snapshot cleanup failed: {e}");
+            tracing::warn!("snapshot cleanup failed for {}: {e}", path.display());
         }
-        Ok(SnapshotSha256::of_bytes(json.as_bytes()))
+    }
+    /// Merge a completed call into the current generation without overwriting concurrent edits.
+    ///
+    /// # Errors
+    /// Reports invalid session metadata, locking or storage failures.
+    pub fn record_usage(
+        &self,
+        id: &SessionId,
+        delta: &SessionStats,
+        warmed_prefix: Option<&SnapshotSha256>,
+    ) -> eyre::Result<SessionStatus> {
+        SessionId::new(id.as_str())?;
+        let dir = self.path(id);
+        let _guard = Self::lock_existing(&dir, id)?;
+        let meta = dir.join("session.json");
+        let mut state = SessionStateV1::parse(&fs::read_to_string(&meta)?, id)?;
+        state.stats.calls += delta.calls;
+        state.stats.prompt_tokens += delta.prompt_tokens;
+        state.stats.cached_tokens += delta.cached_tokens;
+        state.stats.completion_tokens += delta.completion_tokens;
+        state.stats.cost_usd += delta.cost_usd;
+        if warmed_prefix == Some(&state.prefix_sha256) {
+            state.warmed_prefix_sha256 = Some(state.prefix_sha256.clone());
+        }
+        atomic_write(&meta, state.metadata()?.as_bytes())?;
+        Ok(state.status())
     }
     /// # Errors
     /// Rejects unsupported versions, invalid root sets and corrupt snapshots.
@@ -176,20 +276,11 @@ impl SessionStore {
         SessionId::new(id.as_str())?;
         let dir = self.path(id);
         let meta = dir.join("session.json");
-        eyre::ensure!(meta.is_file(), "session '{}' does not exist", id.as_str());
-        let _guard = Self::lock(&dir)?;
+        let _guard = Self::lock_existing(&dir, id)?;
         let json = fs::read_to_string(&meta)?;
 
-        let version: SessionVersionPreflight = facet_json::from_str(&json)?;
-        eyre::ensure!(
-            version.schema_version == 1,
-            "unsupported session schema_version {}",
-            version.schema_version
-        );
-        let state: SessionStateV1 = facet_json::from_str(&json)?;
-        eyre::ensure!(&state.session_id == id, "session id mismatch");
+        let state = SessionStateV1::parse(&json, id)?;
         TokenBudget::new(state.config.max_tokens.get())?;
-        SnapshotSha256::new(state.prefix_sha256.as_str())?;
         eyre::ensure!(
             (0.5..=3.0).contains(&state.manifest.multiplier),
             "invalid stored calibration"
@@ -200,11 +291,13 @@ impl SessionStore {
             eyre::ensure!(r.path.as_path().is_absolute(), "invalid stored root path");
         }
         let base = dir.join("base_snapshot.txt");
+        let backup = dir.join("previous_snapshot.txt");
         let mut body = fs::read_to_string(&base)?;
-        if SnapshotSha256::of_bytes(body.as_bytes()) != state.base_sha256 {
+        if SnapshotSha256::of_bytes(body.as_bytes()) == state.base_sha256 {
+            Self::cleanup_backup(&backup);
+        } else {
             // A crash between the two renames leaves the previous generation recoverable.
-            let backup = dir.join("previous_snapshot.txt");
-            if backup.exists() {
+            if backup.try_exists()? {
                 body = fs::read_to_string(&backup)?;
             }
             eyre::ensure!(
@@ -230,15 +323,42 @@ impl SessionStore {
         session.store.counter.calibration.multiplier = session.state.manifest.multiplier;
         Ok(session)
     }
+    fn is_session(dir: &Path, id: &SessionId) -> eyre::Result<bool> {
+        if Self::regular_file_exists(&dir.join(SESSION_MARKER))? {
+            return Ok(true);
+        }
+        // Sessions written before markers existed must identify themselves.
+        let meta = dir.join("session.json");
+        if !Self::regular_file_exists(&meta)? {
+            return Ok(false);
+        }
+        let json = fs::read_to_string(&meta)?;
+        SessionStateV1::parse(&json, id).wrap_err_with(|| {
+            format!(
+                "cannot confirm session ownership of {}. Check the id and --state-dir",
+                dir.display()
+            )
+        })?;
+        Ok(true)
+    }
     /// # Errors
-    /// Reports directory access or invalid session metadata.
+    /// Reports session directory access failures.
     pub fn list(&self) -> eyre::Result<Vec<SessionId>> {
         let mut ids = vec![];
         if self.dir.try_exists()? {
             for entry in fs::read_dir(&self.dir)? {
                 let entry = entry?;
-                if entry.path().join("session.json").is_file() {
-                    ids.push(SessionId::new(entry.file_name().to_string_lossy())?);
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let Ok(id) = SessionId::new(entry.file_name().to_string_lossy()) else {
+                    continue;
+                };
+                let dir = entry.path();
+                match Self::is_session(&dir, &id) {
+                    Ok(true) => ids.push(id),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!("skipping {}: {error}", dir.display()),
                 }
             }
         }
@@ -250,20 +370,13 @@ impl SessionStore {
     pub fn delete(&self, id: &SessionId) -> eyre::Result<()> {
         SessionId::new(id.as_str())?;
         let dir = self.path(id);
-        let meta = dir.join("session.json");
-        eyre::ensure!(meta.is_file(), "session '{}' does not exist", id.as_str());
-        let guard = Self::lock(&dir)?;
-        let json = fs::read_to_string(&meta)?;
-        if let Ok(state) = facet_json::from_str::<SessionStateV1>(&json) {
-            eyre::ensure!(&state.session_id == id, "session id mismatch");
-        }
-        for file in [
-            "session.json",
-            "base_snapshot.txt",
-            "previous_snapshot.txt",
-            "ledger.jsonl",
-            ".gitignore",
-        ] {
+        let guard = Self::lock_existing(&dir, id)?;
+        eyre::ensure!(
+            Self::is_session(&dir, id)?,
+            "session '{}' does not exist",
+            id.as_str()
+        );
+        for file in SESSION_FILES {
             let path = dir.join(file);
             if path.try_exists()? {
                 fs::remove_file(path)?;
@@ -275,6 +388,30 @@ impl SessionStore {
             fs::remove_file(lock_file)?;
         }
         fs::remove_dir(dir)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_metadata_write_rolls_back_only_a_new_backup() -> eyre::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        // A directory at the destination forces the final atomic rename to fail.
+        fs::create_dir(dir.join("session.json"))?;
+        let base = dir.join("base_snapshot.txt");
+        let backup = dir.join("previous_snapshot.txt");
+        fs::write(&base, "current")?;
+        fs::write(&backup, "obsolete")?;
+        let _ = SessionStore::commit_snapshot(dir, b"{}", None).unwrap_err();
+        assert_eq!(fs::read_to_string(&base)?, "current");
+        assert_eq!(fs::read_to_string(&backup)?, "obsolete");
+        let _ = SessionStore::commit_snapshot(dir, b"{}", Some("replacement")).unwrap_err();
+        assert_eq!(fs::read_to_string(base)?, "current");
+        assert!(!backup.try_exists()?);
         Ok(())
     }
 }

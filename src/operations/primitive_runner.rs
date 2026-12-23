@@ -9,6 +9,7 @@ use super::focus_pack::FocusPack;
 use super::primitive::Primitive;
 use super::raw_brief::RawBrief;
 use super::snap_sweeper::ranked;
+use super::working_diff::filter_supplied_diff;
 use super::working_diff::working_diff;
 use crate::domain::CommandBudget;
 use crate::domain::ReasoningEffort;
@@ -53,13 +54,12 @@ pub(super) async fn run(
             120
         }),
     );
-    if matches!(primitive, Primitive::Blast | Primitive::Invariants) && task.trim().is_empty() {
+    if matches!(primitive, Primitive::Blast | Primitive::Invariants)
+        && (task.trim().is_empty() || is_patch(&task))
+    {
         let roots = roots(target.clone(), state_dir.clone(), runtime, c).await?;
         let scope = c.clone();
-        task = spawn_blocking(move || working_diff(&roots, &scope))
-            .await??
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "(no working-tree diff found)".into());
+        task = spawn_blocking(move || change_task(&task, &roots, &scope)).await??;
     }
     let query = primitive.query(&task);
     let cache_home = runtime.cache_home.clone();
@@ -71,7 +71,7 @@ pub(super) async fn run(
         let store = SessionStore::new(&cache_home, state.as_deref())?;
         let session = store.resolve_current(requested, max_tokens, &scope)?;
         let ledger = store.ledger(&session.state.session_id);
-        Ok((session, ledger))
+        Ok((store, session, ledger))
     })
     .await?;
     let mut request = SavantRequest {
@@ -82,13 +82,25 @@ pub(super) async fn run(
     };
     let mut cache = BTreeMap::new();
     let mut sweep_cost = 0.0;
-    let (session, roots, ledger) = match session {
-        Ok((session, ledger)) => {
-            let roots = session.state.config.roots.clone();
+    let (account, verifier, ledger) = match session {
+        Ok((store, session, ledger)) => {
             request.messages = session.build_messages(&query);
             request.prompt_cache_key = Some(session.prompt_cache_key().as_str().to_owned());
             cache = cache_summary(&session);
-            (Some(session), roots, ledger)
+            let state = session.state;
+            let files = state
+                .owners
+                .into_keys()
+                .filter(|path| {
+                    state.excluded_baseline_hashes.get(path) != state.last_hashes.get(path)
+                })
+                .collect();
+            let verifier = GroundingVerifier::new(state.config.roots).with_allowed_files(files);
+            (
+                Some((store, state.session_id, state.prefix_sha256)),
+                verifier,
+                ledger,
+            )
         }
         Err(err) if err.is::<PackBudgetError>() => {
             let (roots, ledger) = resolve(target, state_dir, runtime, c).await?;
@@ -98,25 +110,21 @@ pub(super) async fn run(
             request.tag = Some(format!("{}:fallback", primitive.name()));
             cache.insert("mode".into(), Value::from("focus_pack_fallback"));
             cache.insert("reason".into(), Value::from(err.to_string()));
-            (None, roots, ledger)
+            let verifier = GroundingVerifier::new(roots).with_allowed_files(pack.files);
+            (None, verifier, ledger)
         }
         Err(err) => return Err(err),
     };
     let result = runtime.savant.complete(request, Some(&ledger), c).await?;
     let mut usage = CallUsage::from(&result);
-    let answer = assemble(primitive, task, result, roots, &ledger, runtime, c).await;
+    let answer = assemble(primitive, task, result, verifier, &ledger, runtime, c).await;
     usage.cost_usd += sweep_cost
         + answer
             .as_ref()
             .map_or(0.0, |b| b.adjudication.snap_cost_usd);
-    if let Some(mut session) = session {
-        let totals = &mut session.state.stats;
-        totals.calls += 1;
-        totals.prompt_tokens += usage.prompt_tokens;
-        totals.cached_tokens += usage.cached_tokens;
-        totals.completion_tokens += usage.completion_tokens;
-        totals.cost_usd += usage.cost_usd;
-        spawn_blocking(move || session.save()).await??;
+    if let Some((store, id, prefix)) = account {
+        let delta = (&usage).into();
+        spawn_blocking(move || store.record_usage(&id, &delta, Some(&prefix))).await??;
     }
     let mut brief = answer?;
     usage.latency_s = start.elapsed().as_secs_f64();
@@ -124,6 +132,32 @@ pub(super) async fn run(
     brief.cache = cache;
     timer.finish();
     Ok(brief)
+}
+
+// These two primitives also accept a prose plan. Only parse explicit patches.
+fn is_patch(task: &str) -> bool {
+    let mut lines = task.trim_start().lines();
+    let first = lines.next().unwrap_or_default();
+    first.starts_with("diff --git")
+        || (first.starts_with("--- ") && lines.next().is_some_and(|line| line.starts_with("+++ ")))
+}
+
+fn change_task(task: &str, roots: &RootSet, c: &CancellationScope) -> eyre::Result<String> {
+    if task.trim().is_empty() {
+        return Ok(working_diff(roots, c)?.into_task());
+    }
+    let (diff, omitted) = filter_supplied_diff(task.trim_start(), roots);
+    eyre::ensure!(
+        !diff.trim().is_empty(),
+        "no reviewable sections in supplied diff"
+    );
+    if omitted.is_empty() {
+        return Ok(diff);
+    }
+    Ok(format!(
+        "Filtered {} excluded or unrecognized file sections\n{diff}",
+        omitted.len()
+    ))
 }
 
 fn cache_summary(session: &RepoRamSession) -> BTreeMap<String, Value> {
@@ -181,14 +215,14 @@ async fn assemble(
     primitive: Primitive,
     task: String,
     result: SavantResult,
-    roots: RootSet,
+    verifier: GroundingVerifier,
     ledger: &Ledger,
     runtime: &SubqRuntime,
     c: &CancellationScope,
 ) -> eyre::Result<OmniscientBrief> {
     let scope = c.clone();
     let mut brief =
-        spawn_blocking(move || ground(primitive, task, result, roots, &scope)).await??;
+        spawn_blocking(move || ground(primitive, task, result, verifier, &scope)).await??;
     if brief.abstained {
         return Ok(brief);
     }
@@ -232,7 +266,7 @@ pub(super) fn ground(
     primitive: Primitive,
     task: String,
     result: SavantResult,
-    roots: RootSet,
+    mut verifier: GroundingVerifier,
     c: &CancellationScope,
 ) -> eyre::Result<OmniscientBrief> {
     c.bail_if_cancelled()?;
@@ -252,7 +286,6 @@ pub(super) fn ground(
         plan_steps: raw.plan_steps,
         ..Default::default()
     };
-    let mut verifier = GroundingVerifier::new(roots);
     let total = verifier.max_snippet_tokens;
     let reserved = |kind: &str| matches!(kind, "preserve" | "test" | "invariant");
     let reserve = raw.findings.iter().any(|f| reserved(&f.kind));
@@ -309,7 +342,7 @@ pub(super) fn ground(
             .filter(|c| !c.file.starts_with("tests/"))
             .map(|c| c.file.clone())
             .collect::<Vec<_>>();
-        brief.related_tests = verifier.related_tests(&symbols, &files, 10);
+        brief.related_tests = verifier.related_tests(&symbols, &files, 10, c)?;
     } else {
         brief.related_tests = raw.recommended_tests.into_iter().take(12).collect();
     }

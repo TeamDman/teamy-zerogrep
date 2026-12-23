@@ -55,10 +55,11 @@ fn roots(dir: &Path, multi: bool) -> eyre::Result<RootSet> {
 }
 
 fn answer(file: &str, kind: &str, quote: &str) -> Reply {
+    let symbol = if quote.is_empty() { "" } else { "lookup" };
     let mut finding = value!({
         "kind": (kind), "claim":"lookup is defined", "detail":"", "commits":[],
         "citations":[
-            {"file":(file),"quote":(quote),"symbol":"lookup","why":"definition","start_line":1,"end_line":1},
+            {"file":(file),"quote":(quote),"symbol":(symbol),"why":"definition","start_line":1,"end_line":1},
             {"file":"invented.rs","quote":"missing","symbol":"","why":"","start_line":3,"end_line":3}
         ]
     });
@@ -283,7 +284,11 @@ async fn cached_primitives_verify_adjudicate_and_account_across_roots() -> eyre:
                     target: target.clone(),
                     state_dir: None,
                     effort: EFFORT,
-                    diff_or_plan: "remove lookup".into(),
+                    diff_or_plan: concat!(
+                        "diff --git a/peer/.env b/peer/.env\n+DB_PASSWORD=supersecret\n",
+                        "diff --git a/dep/core.rs b/dep/core.rs\n-fn lookup() {}\n"
+                    )
+                    .into(),
                 },
                 &rt,
                 &c,
@@ -294,7 +299,11 @@ async fn cached_primitives_verify_adjudicate_and_account_across_roots() -> eyre:
                     target: target.clone(),
                     state_dir: None,
                     effort: EFFORT,
-                    diff_or_plan: "move lookup".into(),
+                    diff_or_plan: concat!(
+                        "--- a/peer/.ENV.local\n+++ b/peer/.ENV.local\n+DB_PASSWORD=supersecret\n",
+                        "--- a/dep/core.rs\n+++ b/dep/core.rs\n+fn lookup() {}\n"
+                    )
+                    .into(),
                 },
                 &rt,
                 &c,
@@ -312,6 +321,11 @@ async fn cached_primitives_verify_adjudicate_and_account_across_roots() -> eyre:
             )
             .await?;
             assert_eq!(third.findings[0].severity.as_deref(), Some("High"));
+            for request in server.requests().iter().skip(2).step_by(2).take(2) {
+                let task = query(&request.body);
+                assert!(!task.contains("supersecret"));
+                assert!(task.contains("dep/core.rs"));
+            }
             assert_session_usage(&server, &home, &id, [first, second, third, fourth])?;
             Ok(())
         })
@@ -363,6 +377,7 @@ fn assert_session_usage(
         assert!(query(&requests[2 * i].body).contains(&report.task));
     }
     assert_eq!(saved.state.stats.calls, 4);
+    assert!(saved.status().warmed);
     assert_eq!(saved.state.stats.prompt_tokens, 4000);
     assert!((saved.state.stats.cost_usd - cost).abs() < 1e-9);
     assert_eq!(
@@ -490,6 +505,134 @@ async fn live_review_distinguishes_clean_missing_and_grounded_changes() -> eyre:
                 assert!(text.contains(expected), "{text}");
             }
             assert!(!text.contains("secret_untouched"));
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn supplied_diff_filters_secret_sections_before_review_and_scopes_ranges() -> eyre::Result<()>
+{
+    CancellationToken::new()
+        .cancellable_scope(|c| async move {
+            let server = MockServer::start(vec![answer("other.rs", "overreach", "")]).await?;
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            let rt = SubqRuntime::from_config(
+                &config(&server),
+                &CacheHome(dir.join("cache")),
+                logged_in(&c).await?,
+            )?;
+            let mut request = VerifyRequest {
+                target: SessionTarget::AdHoc(roots(dir, false)?),
+                state_dir: None,
+                effort: EFFORT,
+                task: "review lookup".into(),
+                diff: concat!(
+                    "diff --git a/foo.txt b/.env\nrename from foo.txt\nrename to .env\n",
+                    "@@ -1 +1 @@\n+DB_PASSWORD=supersecret\n",
+                    "--- a/.ENV.local\n+++ b/.ENV.local\n@@ -1 +1 @@\n+DB_PASSWORD=supersecret\n",
+                    "diff --git a/trace.har b/trace.har\n@@ -1 +1 @@\n+leaked_archive\n",
+                )
+                .into(),
+            };
+            fs::write(dir.join("peer/other.rs"), "fn other() {}\n")?;
+            let empty = verify_change(request.clone(), &rt, &c).await?;
+            assert!(empty.abstained);
+            assert_eq!(empty.verdict.as_deref(), Some("revise"));
+            assert!(server.requests().is_empty());
+            request
+                .diff
+                .push_str("--- a/core.rs\n+++ b/core.rs\n@@ -1 +1 @@\n+fn lookup() {}\n");
+            let report = verify_change(request, &rt, &c).await?;
+            let requests = server.requests();
+            assert_eq!(requests.len(), 1);
+            let text = query(&requests[0].body);
+            assert!(text.contains("+fn lookup() {}"));
+            for secret in [
+                "supersecret",
+                "DB_PASSWORD",
+                ".env",
+                ".ENV.local",
+                "trace.har",
+                "leaked_archive",
+            ] {
+                assert!(!text.contains(secret), "{secret}");
+            }
+            assert!(
+                report
+                    .quarantined
+                    .iter()
+                    .any(|v| v.reason.contains("outside packed context"))
+            );
+            assert_eq!(report.verdict.as_deref(), Some("pass"));
+            assert!(report.adjudication.note.contains("Filtered 3"));
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn incomplete_git_inspection_abstains_or_discloses_partial_review() -> eyre::Result<()> {
+    CancellationToken::new()
+        .cancellable_scope(|c| async move {
+            let server =
+                MockServer::start(vec![answer("peer/new.rs", "overreach", "not found")]).await?;
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            let rt = SubqRuntime::from_config(
+                &config(&server),
+                &CacheHome(dir.join("cache")),
+                logged_in(&c).await?,
+            )?;
+            let targets = roots(dir, true)?;
+            let mut request = VerifyRequest {
+                target: SessionTarget::AdHoc(targets.clone()),
+                state_dir: None,
+                effort: EFFORT,
+                task: "review lookup".into(),
+                diff: String::new(),
+            };
+            let peer = dir.join("peer");
+            fs::remove_file(peer.join("core.rs"))?;
+            let init = Command::new("git")
+                .current_dir(&peer)
+                .args(["init", "--quiet"])
+                .output()
+                .await?;
+            eyre::ensure!(init.status.success(), "{init:?}");
+            let partial = verify_change(request.clone(), &rt, &c).await?;
+            assert!(partial.abstained && partial.abstain_reason.contains("dep"));
+            assert_eq!(partial.verdict.as_deref(), Some("revise"));
+            assert!(partial.summary.contains("Git inspection failed"));
+            fs::write(peer.join("huge.rs"), vec![b'x'; (1 << 20) + 1])?;
+            request.target =
+                SessionTarget::AdHoc(RootSet::new(vec![targets.as_slice()[0].clone()])?);
+            let skipped = verify_change(request.clone(), &rt, &c).await?;
+            assert!(skipped.abstained && skipped.abstain_reason.contains("huge.rs"));
+            assert_eq!(skipped.verdict.as_deref(), Some("revise"));
+            assert!(skipped.summary.contains("Skipped untracked"));
+            assert!(server.requests().is_empty());
+
+            request.target = SessionTarget::AdHoc(targets);
+            fs::write(
+                peer.join("new.rs"),
+                format!("// {}\n", "a".repeat(105)).repeat(401),
+            )?;
+            let reviewed = verify_change(request, &rt, &c).await?;
+            let requests = server.requests();
+            let text = query(&requests[0].body);
+            assert!(text.contains("<coverage_warnings>"));
+            for message in [
+                "Git inspection failed for dep",
+                "huge.rs",
+                "400 lines",
+                "new.rs",
+                "truncated to 40000 characters",
+            ] {
+                assert!(text.contains(message), "{message}");
+                assert!(reviewed.adjudication.note.contains(message), "{message}");
+            }
             Ok(())
         })
         .await

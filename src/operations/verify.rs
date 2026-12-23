@@ -5,6 +5,7 @@ use super::analysis_target;
 use super::primitive::Primitive;
 use super::primitive_runner;
 use super::verify_pack::VerifyPack;
+use super::working_diff::filter_supplied_diff;
 use super::working_diff::working_diff;
 use crate::session::Message;
 use crate::subq::SavantRequest;
@@ -20,23 +21,20 @@ const VERIFY_SYSTEM: &str = concat!(
     "<focus_pack> (never invent paths or line numbers; omit 'N| ' prefixes from quotes). Respond strictly with JSON."
 );
 
-fn no_diff(task: String, clean: bool) -> OmniscientBrief {
+fn no_diff(task: String, warnings: &[String]) -> OmniscientBrief {
+    let clean = warnings.is_empty();
+    let reason = warnings.join(". ");
     OmniscientBrief {
         primitive: "verify_change".into(),
         task,
         verdict: Some(if clean { "pass" } else { "revise" }.into()),
         abstained: !clean,
-        abstain_reason: if clean {
-            String::new()
-        } else {
-            "no git roots available".into()
-        },
         summary: if clean {
-            "No uncommitted diff found in working tree."
+            "No uncommitted diff found in working tree.".into()
         } else {
-            "Could not inspect a Git working tree. Supply a unified diff."
-        }
-        .into(),
+            format!("Could not verify the change. {reason}. Supply a reviewable unified diff.")
+        },
+        abstain_reason: reason,
         ..Default::default()
     }
 }
@@ -61,23 +59,32 @@ pub async fn verify_change(
     };
     let scope = c.clone();
     let check_roots = roots.clone();
-    let diff = spawn_blocking(move || {
+    let (diff, warnings) = spawn_blocking(move || -> eyre::Result<_> {
+        scope.bail_if_cancelled()?;
         if request.diff.trim().is_empty() {
-            working_diff(&check_roots, &scope)
+            let report = working_diff(&check_roots, &scope)?;
+            let warnings = report.coverage_warnings();
+            Ok((report.diff, warnings))
         } else {
-            Ok(Some(request.diff))
+            let (diff, omitted) = filter_supplied_diff(&request.diff, &check_roots);
+            let mut warnings = vec![];
+            if diff.trim().is_empty() {
+                warnings.push("No reviewable file sections remained in the supplied diff".into());
+            } else if !omitted.is_empty() {
+                warnings.push(format!(
+                    "Filtered {} excluded or unrecognized file sections",
+                    omitted.len()
+                ));
+            }
+            Ok((diff, warnings))
         }
     })
     .await??;
-    let Some(diff) = diff else {
-        return Ok(no_diff(task, false));
-    };
     if diff.trim().is_empty() {
-        return Ok(no_diff(task, true));
+        return Ok(no_diff(task, &warnings));
     }
     let scope = c.clone();
-    let pack_roots = roots.clone();
-    let pack = spawn_blocking(move || VerifyPack::build(pack_roots, &diff, &scope)).await??;
+    let pack = spawn_blocking(move || VerifyPack::build(roots, &diff, warnings, &scope)).await??;
     let primitive = Primitive::Verify;
     let request = SavantRequest {
         messages: vec![
@@ -99,9 +106,10 @@ pub async fn verify_change(
     let result = runtime.savant.complete(request, Some(&ledger), c).await?;
     let usage = CallUsage::from(&result);
     let scope = c.clone();
-    let mut brief =
-        spawn_blocking(move || primitive_runner::ground(primitive, task, result, roots, &scope))
-            .await??;
+    let mut brief = spawn_blocking(move || {
+        primitive_runner::ground(primitive, task, result, pack.verifier, &scope)
+    })
+    .await??;
     match brief.verdict.as_deref() {
         Some("revise")
             if !brief.findings.iter().any(|f| {
@@ -118,6 +126,10 @@ pub async fn verify_change(
     brief.related_tests.retain(|test| seen.insert(test.clone()));
     brief.related_tests.truncate(12);
     brief.adjudication.note = "Gate 1 disk-verified FocusPack diff check".into();
+    for warning in pack.warnings {
+        brief.adjudication.note.push_str(". ");
+        brief.adjudication.note.push_str(&warning);
+    }
     brief.usage = usage;
     brief.usage.latency_s = start.elapsed().as_secs_f64();
     Ok(brief)

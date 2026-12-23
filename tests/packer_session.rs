@@ -3,6 +3,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Barrier;
+use std::thread;
 use teamy_cancellation::CancellationToken;
 use teamy_zerogrep::domain::NamedRoot;
 use teamy_zerogrep::domain::RootAlias;
@@ -21,6 +23,7 @@ use teamy_zerogrep::packer::redact_secrets;
 use teamy_zerogrep::packer::render_file;
 use teamy_zerogrep::packer::scan_repo;
 use teamy_zerogrep::paths::CacheHome;
+use teamy_zerogrep::session::SessionStats;
 use teamy_zerogrep::session::SessionStore;
 
 fn root(dir: &Path, name: &str) -> eyre::Result<NamedRoot> {
@@ -273,6 +276,7 @@ fn root_changes_and_promotion() -> eyre::Result<()> {
         duplicate.alias = RootAlias::new("other")?;
         let _ = s.add_root(duplicate, false, None, &c).unwrap_err();
         s.state.stats.calls = 1;
+        s.state.warmed_prefix_sha256 = Some(s.prefix_sha256().clone());
         s.save()?;
         let key = s.prompt_cache_key();
         s.add_root(b.clone(), false, None, &c)?;
@@ -375,7 +379,15 @@ fn history_and_budget() -> eyre::Result<()> {
         );
         let store = SessionStore::new(&home, None)?;
         let id = SessionId::new("trim")?;
-        store.create(id.clone(), cfg, &c)?;
+        // Reserve room for the edit while keeping the original test file out of the base.
+        cfg.max_tokens = TokenBudget::new(cfg.max_tokens.get() + 100)?;
+        let session = store.create(id.clone(), cfg, &c)?;
+        assert!(
+            session
+                .state
+                .excluded_baseline_hashes
+                .contains_key("a/test_main.py")
+        );
         fs::write(test, "edited")?;
         let mut s = store.load(&id)?;
         assert!(s.refresh(&c)?);
@@ -417,6 +429,7 @@ fn recovery_and_failed_mutations() -> eyre::Result<()> {
         let mut s = store.create(id.clone(), cfg, &c)?;
         let mut stale = store.load(&id)?;
         s.state.stats.calls = 1;
+        s.state.warmed_prefix_sha256 = Some(s.prefix_sha256().clone());
         s.save()?;
         assert!(
             stale
@@ -430,18 +443,31 @@ fn recovery_and_failed_mutations() -> eyre::Result<()> {
         assert_eq!(s.state.config.roots.as_slice().len(), 1);
         let dir = store.path(&id);
         let base = dir.join("base_snapshot.txt");
+        let backup = dir.join("previous_snapshot.txt");
+        fs::write(&backup, "obsolete generation")?;
+        assert_eq!(store.load(&id)?.prefix_messages(), s.prefix_messages());
+        assert!(!backup.try_exists()?);
         fs::copy(&base, dir.join("previous_snapshot.txt"))?;
         fs::write(&base, "incomplete replacement")?;
         let restored = store.load(&id)?;
         assert_eq!(s.prefix_messages(), restored.prefix_messages());
         assert_eq!(restored.status().delta_count, 0);
         fs::write(dir.join("session.json"), r#"{"schema_version":2}"#)?;
+        assert_eq!(store.list()?, std::slice::from_ref(&id));
         assert!(
             store
                 .load(&id)
                 .unwrap_err()
                 .to_string()
                 .contains("schema_version")
+        );
+        let error = store
+            .record_usage(&id, &SessionStats::default(), None)
+            .unwrap_err();
+        assert!(error.to_string().contains("schema_version"));
+        assert_eq!(
+            fs::read_to_string(dir.join("session.json"))?,
+            r#"{"schema_version":2}"#
         );
         // Deleting an incompatible or corrupt session still cleans up safely.
         store.delete(&id)?;
@@ -456,6 +482,277 @@ fn recovery_and_failed_mutations() -> eyre::Result<()> {
                 .contains("does not exist")
         );
         assert!(!store.path(&missing).exists());
+        Ok(())
+    })
+}
+
+#[test]
+fn unrelated_projects_in_state_dir_are_left_intact() -> eyre::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = SessionStore::new(&CacheHome(tmp.path().join("cache")), Some(tmp.path()))?;
+    let project = root(tmp.path(), "project")?;
+    let source = root(tmp.path(), "source")?;
+    let id = SessionId::new("project")?;
+    let dir = project.path.as_path();
+    fs::write(dir.join("README.md"), "keep me")?;
+    fs::write(dir.join(".gitignore"), "private")?;
+    CancellationToken::new().with_scope(|c| -> eyre::Result<()> {
+        let err = store
+            .create(id.clone(), config(vec![source])?, &c)
+            .unwrap_err();
+        assert!(err.to_string().contains("README.md"));
+        assert!(!dir.join("session.json").try_exists()?);
+        assert!(!dir.join(".teamy-zerogrep-session").try_exists()?);
+        fs::write(dir.join("session.json"), "not a session")?;
+        assert_eq!(store.list()?, Vec::<SessionId>::new());
+        let _ = store.load(&id).unwrap_err();
+        let _ = store
+            .record_usage(&id, &SessionStats::default(), None)
+            .unwrap_err();
+        let _ = store.delete(&id).unwrap_err();
+        assert_eq!(
+            fs::read_to_string(dir.join("session.json"))?,
+            "not a session"
+        );
+        assert_eq!(fs::read_to_string(dir.join("README.md"))?, "keep me");
+        assert_eq!(fs::read_to_string(dir.join(".gitignore"))?, "private");
+        assert!(!dir.join(".lock").try_exists()?);
+        Ok(())
+    })
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn redirected_session_directory_is_never_claimed_or_deleted() -> eyre::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let foreign = tmp.path().join("foreign");
+    fs::create_dir(&state)?;
+    fs::create_dir(&foreign)?;
+    let store = SessionStore::new(&CacheHome(tmp.path().join("cache")), Some(&state))?;
+    let id = SessionId::new("redirected")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&foreign, store.path(&id))?;
+    // Directory junctions exercise reparse points without developer mode.
+    #[cfg(windows)]
+    let result = Command::new("cmd.exe")
+        .current_dir(tmp.path())
+        .args(["/d", "/c", "mklink", "/J", r"state\redirected", "foreign"])
+        .output()?;
+    #[cfg(windows)]
+    eyre::ensure!(
+        result.status.success(),
+        "junction fixture failed: {result:?}"
+    );
+    CancellationToken::new().with_scope(|c| -> eyre::Result<()> {
+        let source = root(tmp.path(), "source")?;
+        let _ = store
+            .create(id.clone(), config(vec![source])?, &c)
+            .unwrap_err();
+        assert!(fs::read_dir(&foreign)?.next().is_none());
+        let marker = foreign.join(".teamy-zerogrep-session");
+        fs::write(&marker, b"teamy-zerogrep-session-v1\n")?;
+        fs::write(foreign.join(".gitignore"), "keep me")?;
+        assert_eq!(store.list()?, Vec::<SessionId>::new());
+        let _ = store.delete(&id).unwrap_err();
+        assert!(marker.is_file());
+        assert_eq!(fs::read_to_string(foreign.join(".gitignore"))?, "keep me");
+        assert!(!foreign.join(".lock").try_exists()?);
+        Ok(())
+    })
+}
+
+#[test]
+fn markerless_sessions_require_matching_v1_metadata() -> eyre::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = SessionStore::new(&CacheHome(tmp.path().join("cache")), None)?;
+    let id = SessionId::new("legacy")?;
+    let other = SessionId::new("other")?;
+    let dir = store.path(&id);
+    let marker = dir.join(".teamy-zerogrep-session");
+    let meta = dir.join("session.json");
+    CancellationToken::new().with_scope(|c| -> eyre::Result<()> {
+        store.create(id.clone(), config(vec![root(tmp.path(), "src")?])?, &c)?;
+        assert_eq!(fs::read(&marker)?, b"teamy-zerogrep-session-v1\n");
+        fs::remove_file(&marker)?;
+        let legacy = fs::read_to_string(&meta)?
+            .lines()
+            .filter(|line| !line.contains("\"warmed_prefix_sha256\""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&meta, &legacy)?;
+        fs::create_dir(store.path(&other))?;
+        fs::copy(&meta, store.path(&other).join("session.json"))?;
+        assert_eq!(store.list()?, std::slice::from_ref(&id));
+        let _ = store.delete(&other).unwrap_err();
+        fs::write(
+            store.path(&other).join(".teamy-zerogrep-session"),
+            b"teamy-zerogrep-session-v1\n",
+        )?;
+        let error = store
+            .record_usage(&other, &SessionStats::default(), None)
+            .unwrap_err();
+        assert!(error.to_string().contains("session id mismatch"));
+        assert_eq!(
+            fs::read_to_string(store.path(&other).join("session.json"))?,
+            legacy
+        );
+        let mut session = store.load(&id)?;
+        assert!(!session.status().warmed);
+        session.save()?;
+        assert!(marker.is_file());
+        fs::remove_file(marker)?;
+        store.delete(&id)?;
+        assert!(!dir.try_exists()?);
+        Ok(())
+    })
+}
+
+#[test]
+fn concurrent_usage_updates_merge_into_the_latest_session() -> eyre::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = SessionStore::new(&CacheHome(tmp.path().join("cache")), None)?;
+    let id = SessionId::new("usage")?;
+    let source = root(tmp.path(), "source")?;
+    let path = source.path.as_path().join("lib.rs");
+    fs::write(&path, "original")?;
+    CancellationToken::new().with_scope(|c| -> eyre::Result<()> {
+        let mut session = store.create(id.clone(), config(vec![source])?, &c)?;
+        let prefix = session.prefix_sha256().clone();
+        fs::write(path, "new contents")?;
+        assert!(session.refresh(&c)?);
+        let barrier = Barrier::new(2);
+        let record = |n| {
+            let delta = SessionStats {
+                calls: 1,
+                prompt_tokens: 100 * n,
+                cached_tokens: 10 * n,
+                completion_tokens: n,
+                cost_usd: 0.25,
+            };
+            barrier.wait();
+            store.record_usage(&id, &delta, Some(&prefix))
+        };
+        let mut statuses = thread::scope(|scope| -> eyre::Result<_> {
+            let first = scope.spawn(|| record(1));
+            let second = scope.spawn(|| record(2));
+            Ok([first.join().unwrap()?, second.join().unwrap()?])
+        })?;
+        statuses.sort_by_key(|s| s.calls);
+        assert_eq!(statuses[0].calls, 1);
+        assert_eq!(statuses[1].calls, 2);
+        let saved = store.load(&id)?;
+        let stats = &saved.state.stats;
+        assert_eq!(stats.calls, 2);
+        assert_eq!(stats.prompt_tokens, 300);
+        assert_eq!(stats.cached_tokens, 30);
+        assert_eq!(stats.completion_tokens, 3);
+        assert!((stats.cost_usd - 0.5).abs() < f64::EPSILON);
+        assert!(saved.status().warmed);
+        assert_eq!(saved.render_tail(""), session.render_tail(""));
+        for status in statuses {
+            assert!(status.warmed);
+            assert_eq!(status.prompt_cache_key, session.prompt_cache_key().as_str());
+            assert_eq!(status.delta_tokens, session.status().delta_tokens);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn compaction_clears_warmth_and_late_usage_only_counts_the_call() -> eyre::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = SessionStore::new(&CacheHome(tmp.path().join("cache")), None)?;
+    let id = SessionId::new("compact")?;
+    let source = root(tmp.path(), "source")?;
+    let peer = root(tmp.path(), "peer")?;
+    let file = source.path.as_path().join("lib.rs");
+    fs::write(&file, "original")?;
+    fs::write(peer.path.as_path().join("peer.rs"), "peer")?;
+    CancellationToken::new().with_scope(|c| -> eyre::Result<()> {
+        let session = store.create(id.clone(), config(vec![source])?, &c)?;
+        let delta = SessionStats {
+            calls: 1,
+            ..Default::default()
+        };
+        let prefix = session.prefix_sha256();
+        assert!(store.record_usage(&id, &delta, Some(prefix))?.warmed);
+        let mut current = store.load(&id)?;
+        fs::write(file, "edited")?;
+        current.compact_snapshot(&c)?;
+        assert_ne!(current.prefix_sha256(), prefix);
+        assert!(!current.status().warmed);
+        assert_eq!(current.status().calls, 1);
+        let late = store.record_usage(&id, &delta, Some(prefix))?;
+        assert!(!late.warmed);
+        assert_eq!(late.calls, 2);
+        let mut current = store.load(&id)?;
+        assert!(!current.status().warmed);
+        current.add_root(peer.clone(), false, None, &c)?;
+        assert!(current.state.deltas.is_empty());
+        current.remove_root(&peer.alias, false, None, &c)?;
+        assert!(current.state.deltas.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn refresh_rejects_over_budget_edits_without_saving_them() -> eyre::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = SessionStore::new(&CacheHome(tmp.path().join("cache")), None)?;
+    let id = SessionId::new("budget")?;
+    let source = root(tmp.path(), "source")?;
+    let file = source.path.as_path().join("lib.rs");
+    fs::write(&file, "fn original() {}")?;
+    let mut cfg = config(vec![source])?;
+    cfg.max_tokens = TokenBudget::new(500)?;
+    CancellationToken::new().with_scope(|c| -> eyre::Result<()> {
+        let mut session = store.create(id.clone(), cfg, &c)?;
+        let metadata = store.path(&id).join("session.json");
+        let saved = fs::read(&metadata)?;
+        let hashes = session.state.last_hashes.clone();
+        fs::write(file, "fn oversized() {}\n".repeat(500))?;
+        let err = session
+            .refresh(&c)
+            .unwrap_err()
+            .downcast::<PackBudgetError>()?;
+        assert!(err.required > 500);
+        assert_eq!(err.max_tokens, 500);
+        assert!(session.state.deltas.is_empty());
+        assert_eq!(session.state.last_hashes, hashes);
+        assert_eq!(fs::read(metadata)?, saved);
+        Ok(())
+    })
+}
+
+#[cfg(windows)]
+#[test]
+fn refresh_preserves_an_unreadable_file_while_recording_other_changes() -> eyre::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let store = SessionStore::new(&CacheHome(tmp.path().join("cache")), None)?;
+    let id = SessionId::new("transient")?;
+    let source = root(tmp.path(), "source")?;
+    let file = source.path.as_path().join("locked.rs");
+    let other = source.path.as_path().join("other.rs");
+    fs::write(&file, "keep this file")?;
+    CancellationToken::new().with_scope(|c| -> eyre::Result<()> {
+        let mut session = store.create(id.clone(), config(vec![source])?, &c)?;
+        let path = "source/locked.rs";
+        let hash = session.state.last_hashes[path].clone();
+        let locked = fs::File::options().read(true).share_mode(0).open(&file)?;
+        fs::write(other, "new file")?;
+        assert!(session.refresh(&c)?);
+        let mut saved = store.load(&id)?;
+        assert_eq!(saved.state.deltas[0].changed_files, ["source/other.rs"]);
+        assert_eq!(saved.state.last_hashes[path], hash);
+        assert_eq!(saved.state.owners[path], "source");
+        drop(locked);
+        assert!(!saved.refresh(&c)?);
+        fs::remove_file(file)?;
+        assert!(saved.refresh(&c)?);
+        assert_eq!(saved.state.deltas[1].changed_files, [path]);
         Ok(())
     })
 }

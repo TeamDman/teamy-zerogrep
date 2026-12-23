@@ -5,6 +5,8 @@ use teamy_cancellation::CancellationToken;
 use teamy_zerogrep::domain::NamedRoot;
 use teamy_zerogrep::domain::RootRole;
 use teamy_zerogrep::domain::RootSet;
+use teamy_zerogrep::packer::DEFAULT_MAX_DATA_FILE_BYTES;
+use teamy_zerogrep::packer::scan_repo;
 use teamy_zerogrep::verify::Citation;
 use teamy_zerogrep::verify::CitationStatus;
 use teamy_zerogrep::verify::GroundingVerifier;
@@ -170,6 +172,159 @@ fn aliases_git_paths_and_containment() -> eyre::Result<()> {
         assert!(verifier.resolve("dep/link.rs").is_none());
         assert!(verifier.resolve("peerA/innocent.rs").is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn excluded_files_cannot_be_resolved_verified_or_hydrated() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut targets = roots(dir.path(), &["project"])?.into_vec();
+    targets[0].exclude_globs.push("private/**".into());
+    let base = dir.path().join("project");
+    fs::create_dir(base.join(".git"))?;
+    fs::write(base.join(".gitignore"), "ignored.rs\nhidden/\n*.tmp\n")?;
+    fs::create_dir_all(base.join("hidden/.git"))?;
+    fs::create_dir(base.join("src"))?;
+    fs::write(base.join("src/.gitignore"), "!public.tmp\n")?;
+    fs::write(base.join("src/public.tmp"), "accessible")?;
+    let mut verifier = GroundingVerifier::new(RootSet::new(targets)?);
+    let blocked = [
+        ".git/config",
+        ".ENV.local",
+        "trace.har",
+        "Cargo.lock",
+        "bundle.min.js",
+        "file.bin",
+        "ignored.rs",
+        "hidden/test_router.py",
+        "private/key.rs",
+        "src/other.tmp",
+    ];
+    for rel in blocked {
+        let path = base.join(rel);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, "private content")?;
+        assert!(verifier.resolve(rel).is_none(), "{rel}");
+        let result = verifier.verify_all(&[citation(rel, 1, "private content", "")], true);
+        assert_eq!(result.stats.stripped, 1, "{rel}");
+        assert!(result.stripped[0].snippet.is_none());
+    }
+    #[cfg(unix)]
+    for (index, rel) in blocked.iter().enumerate() {
+        use std::os::unix::fs::symlink;
+        let alias = format!("alias_{index}.rs");
+        symlink(base.join(rel), base.join(&alias))?;
+        assert!(verifier.resolve(&alias).is_none(), "{rel}");
+    }
+    assert!(verifier.resolve("src/public.tmp").is_some());
+    Ok(())
+}
+
+#[test]
+fn range_only_citations_require_packed_context() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut verifier = GroundingVerifier::new(roots(dir.path(), &["app", "dep"])?)
+        .with_allowed_files(["app/lib.rs".into()].into());
+    for path in ["app/lib.rs", "dep/lib.rs"] {
+        fs::write(dir.path().join(path), "fn example() {}")?;
+    }
+    let findings = verifier.verify_all(
+        &[
+            citation("app/lib.rs", 1, "", ""),
+            citation("dep/lib.rs", 1, "", ""),
+            citation("dep/lib.rs", 1, "fn example", ""),
+        ],
+        true,
+    );
+    assert_eq!(findings.verified.len(), 2);
+    assert_eq!(findings.verified[0].evidence, "range_only");
+    assert_eq!(findings.verified[1].evidence, "quote");
+    assert_eq!(findings.stripped.len(), 1);
+    let stripped = &findings.stripped[0];
+    assert_eq!(stripped.status, CitationStatus::Ungrounded);
+    assert_eq!(
+        stripped.reason,
+        "range-only citation targets file outside packed context"
+    );
+    assert!(stripped.snippet.is_none());
+    assert!(verifier.snippet(stripped).is_none());
+    Ok(())
+}
+
+#[test]
+fn scanner_and_verifier_share_long_path_containment() -> eyre::Result<()> {
+    CancellationToken::new().with_scope(|c| {
+        let dir = tempfile::tempdir()?;
+        let targets = roots(dir.path(), &["project"])?;
+        let root = &targets.as_slice()[0];
+        let rel = format!("{}file.rs", "deep_directory/".repeat(20));
+        let path = fs::canonicalize(root.path.as_path())?.join(&rel);
+        assert!(path.as_os_str().len() > 260);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, "fn example() {}")?;
+        let (files, _) = scan_repo(root, DEFAULT_MAX_DATA_FILE_BYTES, &c)?;
+        assert_eq!(files[&rel], "fn example() {}");
+        let verifier = GroundingVerifier::new(targets);
+        let (resolved, _) = verifier.resolve(&rel).expect("contained long path");
+        assert_eq!(fs::read_to_string(resolved)?, files[&rel]);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_quote_must_intersect_the_named_symbol() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut verifier = GroundingVerifier::new(roots(dir.path(), &["project"])?);
+    let mut check = |file: &str, source: &str| -> eyre::Result<()> {
+        fs::write(dir.path().join("project").join(file), source)?;
+        let wrong = citation(file, 2, "erase()", "authorize");
+        let result = verifier.verify_all(&[wrong], true);
+        assert_eq!(result.stats.stripped, 1);
+        assert_eq!(
+            result.stripped[0].reason,
+            r#"quote does not fall within symbol "authorize""#
+        );
+        assert!(result.stripped[0].snippet.is_none());
+        // Even though audit() occurs in both bodies, it is unique inside authorize.
+        for line in [3, 99] {
+            let moved = verifier.verify(&citation(file, line, "audit()", "authorize"));
+            assert_eq!(
+                (moved.status, moved.start_line),
+                (CitationStatus::Shifted, 6)
+            );
+        }
+        Ok(())
+    };
+    check(
+        "auth.py",
+        "def delete_user():\n    erase()\n    audit()\n\ndef authorize():\n    audit()\n",
+    )?;
+    #[cfg(feature = "treesitter")]
+    check(
+        "auth.rs",
+        "fn delete_user() {\n    erase();\n    audit();\n}\nfn authorize() {\n    audit();\n}\n",
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "treesitter")]
+#[test]
+fn shared_symbols_use_all_matching_spans() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let verifier = GroundingVerifier::new(roots(dir.path(), &["project"])?);
+    fs::write(
+        dir.path().join("project/job.rs"),
+        "impl A { fn run() { work(); } }\n\nimpl B { fn run() { halt(); } }\n",
+    )?;
+    for quote in ["", "halt()"] {
+        let hit = verifier.verify(&citation("job.rs", 3, quote, "run"));
+        assert_eq!((hit.status, hit.start_line), (CitationStatus::Exact, 3));
+    }
+    let closest = verifier.verify(&citation("job.rs", 4, "", "run"));
+    assert_eq!(
+        (closest.status, closest.start_line),
+        (CitationStatus::Shifted, 3)
+    );
     Ok(())
 }
 
@@ -385,12 +540,49 @@ fn commits_and_related_tests_include_dependencies() -> eyre::Result<()> {
         dir.path().join("app/router_test.go"),
         "func TestDispatch() { dispatch() }\n",
     )?;
-    let tests = verifier.related_tests(&["Router.dispatch".into()], &["dep/router.py".into()], 5);
+    let tests = CancellationToken::new().with_scope(|c| {
+        verifier.related_tests(
+            &["Router.dispatch".into()],
+            &["dep/router.py".into()],
+            5,
+            &c,
+        )
+    })?;
     assert_eq!(
         tests,
         ["dep/test_router.py::test_dispatch", "app/router_test.go"]
     );
     Ok(())
+}
+
+#[test]
+fn parent_ignore_and_exclusions_apply_to_grounding_tests_and_local_search() -> eyre::Result<()> {
+    CancellationToken::new().with_scope(|c| {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join(".git"))?;
+        fs::write(dir.path().join(".gitignore"), "/app/test_ignored.py\n")?;
+        let mut targets = roots(dir.path(), &["app"])?.into_vec();
+        targets[0].exclude_globs.push("test_hidden.py".into());
+        for name in ["test_visible.py", "test_ignored.py", "test_hidden.py"] {
+            fs::write(
+                dir.path().join("app").join(name),
+                "def test_check():\n    dispatch()\n",
+            )?;
+        }
+        let targets = RootSet::new(targets)?;
+        let hits = local_rg(&targets, "dispatch", 10, &c)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "test_visible.py");
+        let verifier = GroundingVerifier::new(targets);
+        assert!(verifier.resolve("test_ignored.py").is_none());
+        let symbols = ["dispatch".into()];
+        let tests = verifier.related_tests(&symbols, &[], 10, &c)?;
+        assert_eq!(tests, ["test_visible.py::test_check"]);
+        c.request_cancel("cancel related tests");
+        let error = verifier.related_tests(&symbols, &[], 10, &c).unwrap_err();
+        assert!(error.to_string().contains("cancel related tests"));
+        Ok(())
+    })
 }
 
 #[test]
