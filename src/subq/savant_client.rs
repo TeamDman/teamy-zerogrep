@@ -119,12 +119,14 @@ impl SavantClient {
             .as_object()
             .is_some_and(|o| o.get("stream").is_some());
         let mut data = SavantResponse::new(&self.config.model, stream);
-        let deadline = request
+        let deadline_duration = request
             .deadline_s
             .filter(|_| stream)
-            .map(|s| {
+            .map(Duration::from_secs_f64);
+        let header_deadline = deadline_duration
+            .map(|d| {
                 Instant::now()
-                    .checked_add(Duration::from_secs_f64(s))
+                    .checked_add(d)
                     .ok_or_else(|| SubqError::Config("deadline is out of range".into()))
             })
             .transpose()?;
@@ -136,16 +138,23 @@ impl SavantClient {
             attempts,
             &self.cooldown_until,
         );
-        let response = match deadline {
+        let response = match header_deadline {
             Some(at) => timeout_at(at, post)
                 .await
-                .map_err(|_error| SubqError::Deadline)??,
+                .map_err(|_error| SubqError::Deadline {
+                    deadline_s: deadline_duration.map_or(0.0, |d| d.as_secs_f64()),
+                    elapsed_s: data.elapsed_s(),
+                    received_headers: false,
+                    reasoning_chars: 0,
+                    content_chars: 0,
+                    ttft_s: None,
+                })??,
             None => post.await?,
         };
         data.read(
             response,
             request,
-            deadline,
+            deadline_duration,
             Duration::from_secs_f64(self.config.early_close_grace_s),
         )
         .await?;

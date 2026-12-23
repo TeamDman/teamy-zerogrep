@@ -272,7 +272,10 @@ async fn brief_and_verify_enforce_a_three_minute_first_answer_deadline() -> eyre
         time::resume();
         let error = result?.unwrap_err();
         assert!(
-            matches!(error.downcast_ref::<SubqError>(), Some(SubqError::Deadline)),
+            matches!(
+                error.downcast_ref::<SubqError>(),
+                Some(SubqError::Deadline { .. })
+            ),
             "{error:?}"
         );
         assert!(elapsed >= Duration::from_secs(179), "{elapsed:?}");

@@ -70,6 +70,7 @@ async fn confirm_batch(
         response_format: Some(json_schema_format("confirm", confirm_schema())?),
         ..SavantRequest::default()
     };
+    let started = tokio::time::Instant::now();
     for _ in 0..2 {
         if let Ok(result) = timeout(
             Duration::from_secs(300),
@@ -80,7 +81,14 @@ async fn confirm_batch(
             return result;
         }
     }
-    Err(SubqError::Deadline)
+    Err(SubqError::Deadline {
+        deadline_s: 300.0,
+        elapsed_s: started.elapsed().as_secs_f64(),
+        received_headers: false,
+        reasoning_chars: 0,
+        content_chars: 0,
+        ttft_s: None,
+    })
 }
 
 fn apply_verdicts(

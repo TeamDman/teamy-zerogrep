@@ -127,6 +127,7 @@ impl LocateRead {
         deadline: u64,
         c: &CancellationScope,
     ) -> Result<SavantResult, SubqError> {
+        let started = tokio::time::Instant::now();
         for _ in 0..2 {
             if let Ok(result) = timeout(
                 Duration::from_secs(deadline),
@@ -137,7 +138,14 @@ impl LocateRead {
                 return result;
             }
         }
-        Err(SubqError::Deadline)
+        Err(SubqError::Deadline {
+            deadline_s: Duration::from_secs(deadline).as_secs_f64(),
+            elapsed_s: started.elapsed().as_secs_f64(),
+            received_headers: false,
+            reasoning_chars: 0,
+            content_chars: 0,
+            ttft_s: None,
+        })
     }
 
     fn parse(

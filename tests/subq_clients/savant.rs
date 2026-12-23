@@ -826,12 +826,15 @@ async fn truncation_retries_are_bounded() -> eyre::Result<()> {
 }
 
 #[tokio::test]
-async fn deadline_interrupts_silent_and_reasoning_only_streams() -> eyre::Result<()> {
+async fn deadline_interrupts_silent_and_stalled_reasoning_streams() -> eyre::Result<()> {
     CancellationToken::new()
         .with_async_scope(|scope| async move {
-            for stream in [
-                "",
-                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"unfinished\"}}]}\n\n",
+            for (stream, expected_reasoning_chars) in [
+                ("", 0),
+                (
+                    "data: {\"choices\":[{\"delta\":{\"reasoning\":\"unfinished\"}}]}\n\n",
+                    10,
+                ),
             ] {
                 let closed = Arc::new(Notify::new());
                 let (server, savant) =
@@ -843,10 +846,97 @@ async fn deadline_interrupts_silent_and_reasoning_only_streams() -> eyre::Result
                 let error = timeout(BOUND, savant.complete(timed, None, &scope))
                     .await?
                     .unwrap_err();
-                assert!(matches!(error, SubqError::Deadline));
+                assert!(
+                    matches!(
+                        error,
+                        SubqError::Deadline {
+                            received_headers: true,
+                            reasoning_chars,
+                            content_chars: 0,
+                            ..
+                        } if reasoning_chars == expected_reasoning_chars
+                    ),
+                    "unexpected error: {error}"
+                );
                 timeout(BOUND, closed.notified()).await?;
                 assert_eq!(server.requests().len(), 1);
             }
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn deadline_allows_actively_streaming_reasoning_past_initial_window() -> eyre::Result<()> {
+    CancellationToken::new()
+        .with_async_scope(|scope| async move {
+            // Stream 5 reasoning chunks spaced 80ms apart (400ms total > 200ms stall deadline)
+            // before delivering the final content and [DONE]. Active reasoning must not be killed.
+            let chunks = vec![
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"step 1 \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"step 2 \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"step 3 \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"step 4 \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"step 5 \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":true}\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ];
+            let (server, savant) = connected(
+                vec![Reply::stream_chunks(chunks, Duration::from_millis(80))],
+                &scope,
+            )
+            .await?;
+            let timed = SavantRequest {
+                deadline_s: Some(0.2),
+                ..request()
+            };
+            let result = timeout(BOUND, savant.complete(timed, None, &scope)).await??;
+            assert_eq!(result.content, "{\"ok\":true}");
+            assert_eq!(result.reasoning_chars, 35);
+            assert!(result.ttft_s.is_some());
+            assert_eq!(server.requests().len(), 1);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn deadline_still_interrupts_heartbeat_only_streams() -> eyre::Result<()> {
+    CancellationToken::new()
+        .with_async_scope(|scope| async move {
+            let closed = Arc::new(Notify::new());
+            let chunks = vec![
+                ": heartbeat\r\n\r\n",
+                ": heartbeat\r\n\r\n",
+                ": heartbeat\r\n\r\n",
+                ": heartbeat\r\n\r\n",
+            ];
+            let (server, savant) = connected(
+                vec![Reply::stream_chunks(chunks, Duration::from_millis(80)).stall(&closed)],
+                &scope,
+            )
+            .await?;
+            let timed = SavantRequest {
+                deadline_s: Some(0.2),
+                ..request()
+            };
+            let error = timeout(BOUND, savant.complete(timed, None, &scope))
+                .await?
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    SubqError::Deadline {
+                        received_headers: true,
+                        reasoning_chars: 0,
+                        content_chars: 0,
+                        ..
+                    }
+                ),
+                "unexpected error: {error}"
+            );
+            timeout(BOUND, closed.notified()).await?;
+            assert_eq!(server.requests().len(), 1);
             Ok(())
         })
         .await

@@ -55,6 +55,7 @@ struct Reply {
     status: u16,
     retry_after: Option<&'static str>,
     chunks: Vec<Vec<u8>>,
+    chunk_delay: Option<std::time::Duration>,
     closed: Option<Arc<Notify>>,
 }
 impl Reply {
@@ -63,6 +64,7 @@ impl Reply {
             status,
             retry_after: None,
             chunks: vec![body.into().into_bytes()],
+            chunk_delay: None,
             closed: None,
         }
     }
@@ -71,6 +73,16 @@ impl Reply {
             status: 200,
             retry_after: None,
             chunks: body.as_bytes().chunks(13).map(<[u8]>::to_vec).collect(),
+            chunk_delay: None,
+            closed: None,
+        }
+    }
+    fn stream_chunks(chunks: Vec<&str>, chunk_delay: std::time::Duration) -> Self {
+        Self {
+            status: 200,
+            retry_after: None,
+            chunks: chunks.into_iter().map(|s| s.as_bytes().to_vec()).collect(),
+            chunk_delay: Some(chunk_delay),
             closed: None,
         }
     }
@@ -86,7 +98,7 @@ impl Reply {
         if self.status == 0 {
             return Ok(());
         }
-        let mime = if self.chunks.len() > 1 || self.closed.is_some() {
+        let mime = if self.chunks.len() > 1 || self.closed.is_some() || self.chunk_delay.is_some() {
             "text/event-stream"
         } else {
             "application/json"
@@ -100,15 +112,31 @@ impl Reply {
         );
         socket.write_all(headers.as_bytes()).await?;
         received.notify_one();
-        for bytes in self.chunks {
+        for (index, bytes) in self.chunks.into_iter().enumerate() {
             if bytes.is_empty() {
                 continue;
             }
-            socket
-                .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
-                .await?;
-            socket.write_all(&bytes).await?;
-            socket.write_all(b"\r\n").await?;
+            if index > 0
+                && let Some(delay) = self.chunk_delay
+            {
+                tokio::time::sleep(delay).await;
+            }
+            let write = async {
+                socket
+                    .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
+                    .await?;
+                socket.write_all(&bytes).await?;
+                socket.write_all(b"\r\n").await?;
+                socket.flush().await
+            }
+            .await;
+            if let Err(err) = write {
+                if let Some(closed) = self.closed {
+                    closed.notify_one();
+                    return Ok(());
+                }
+                return Err(err.into());
+            }
         }
         if let Some(closed) = self.closed {
             let _ = socket.read(&mut [0u8]).await;

@@ -52,7 +52,11 @@ impl SavantResponse {
         }
     }
 
-    fn ingest(&mut self, chunk: &Value, n: usize) -> Result<(), SubqError> {
+    pub(super) fn elapsed_s(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    fn ingest(&mut self, chunk: &Value, n: usize) -> Result<bool, SubqError> {
         if let Some(usage) = field(chunk, "usage").filter(|v| v.is_object()) {
             self.usage = SavantUsage::from_api(usage);
         }
@@ -61,10 +65,11 @@ impl SavantResponse {
         }
         let Some(choices) = field(chunk, "choices").and_then(Value::as_array) else {
             if field(chunk, "usage").is_some() {
-                return Ok(());
+                return Ok(false);
             }
             return Err(SubqError::Parse("missing completion choices".into()));
         };
+        let mut made_progress = false;
         for (position, choice) in choices.iter().enumerate() {
             let index = field(choice, "index").and_then(number).unwrap_or(position);
             if index >= n {
@@ -84,47 +89,56 @@ impl SavantResponse {
                 .filter(|s| !s.is_empty())
                 .or_else(|| field(part, "reasoning_content").and_then(string))
                 .unwrap_or_default();
-            if self.streamed
-                && self.ttft_s.is_none()
-                && (!content.is_empty() || !reasoning.is_empty())
-            {
-                self.ttft_s = Some(self.started.elapsed().as_secs_f64());
+            if !content.is_empty() || !reasoning.is_empty() {
+                made_progress = true;
+                if self.streamed && self.ttft_s.is_none() {
+                    self.ttft_s = Some(self.started.elapsed().as_secs_f64());
+                }
             }
             result.content.push_str(content);
             result.reasoning_chars += reasoning.chars().count();
         }
-        Ok(())
+        Ok(made_progress)
     }
 
-    fn line(&mut self, line: &[u8], n: usize) -> Result<bool, SubqError> {
+    fn line(&mut self, line: &[u8], n: usize) -> Result<(bool, bool), SubqError> {
         let Some(data) = line.strip_prefix(b"data:") else {
-            return Ok(false);
+            return Ok((false, false));
         };
         let data = data.trim_ascii();
         if data == b"[DONE]" {
-            return Ok(true);
+            return Ok((true, false));
         }
         if !data.is_empty() {
             let chunk = facet_json::from_slice(data)
                 .map_err(|_error| SubqError::Parse("invalid SSE event".into()))?;
-            self.ingest(&chunk, n)?;
+            let made_progress = self.ingest(&chunk, n)?;
+            return Ok((false, made_progress));
         }
-        Ok(false)
+        Ok((false, false))
     }
 
     pub(super) async fn read(
         &mut self,
         response: Response,
         request: &SavantRequest,
-        mut deadline: Option<Instant>,
+        deadline_duration: Option<Duration>,
         grace: Duration,
     ) -> Result<(), SubqError> {
         if !self.streamed {
             let bytes = response.bytes().await?;
             let data = facet_json::from_slice(&bytes)
                 .map_err(|_error| SubqError::Parse("invalid completion JSON".into()))?;
-            return self.ingest(&data, request.n);
+            self.ingest(&data, request.n)?;
+            return Ok(());
         }
+        let mut deadline = deadline_duration
+            .map(|d| {
+                Instant::now()
+                    .checked_add(d)
+                    .ok_or_else(|| SubqError::Config("deadline is out of range".into()))
+            })
+            .transpose()?;
         let mut stream = response.bytes_stream();
         let mut buffer = Vec::new();
         let mut close_at = None;
@@ -141,30 +155,47 @@ impl SavantResponse {
                         self.early_closed = true;
                         break;
                     }
-                    if self.choices.values().all(|r| r.content.is_empty()) {
-                        return Err(SubqError::Deadline);
-                    }
-                    // The deadline bounds time to visible content, not time to finish it.
-                    deadline = None;
-                    continue;
+                    let reasoning_chars = self.choices.values().map(|r| r.reasoning_chars).sum();
+                    let content_chars = self.choices.values().map(|r| r.content.len()).sum();
+                    return Err(SubqError::Deadline {
+                        deadline_s: deadline_duration.map_or(0.0, |d| d.as_secs_f64()),
+                        elapsed_s: self.elapsed_s(),
+                        received_headers: true,
+                        reasoning_chars,
+                        content_chars,
+                        ttft_s: self.ttft_s,
+                    });
                 }
                 next = stream.next() => next,
             };
             let Some(bytes) = next else {
-                if !buffer.is_empty() && self.line(&buffer, request.n)? {
+                if !buffer.is_empty() && self.line(&buffer, request.n)?.0 {
                     self.saw_done = true;
                 }
                 break;
             };
+            let mut batch_progress = false;
             for part in bytes?.split_inclusive(|b| *b == b'\n') {
                 buffer.extend_from_slice(part);
                 if part.ends_with(b"\n") {
-                    if self.line(&buffer, request.n)? {
+                    let (done, made_progress) = self.line(&buffer, request.n)?;
+                    batch_progress |= made_progress;
+                    if done {
                         self.saw_done = true;
                         return Ok(());
                     }
                     buffer.clear();
                 }
+            }
+            // Active token progress (including reasoning chunks) proves the stream is alive
+            // and resets the stall watchdog, while stalled streams still time out after `deadline_s`.
+            // When `n > 1` and at least one choice already stopped, keep the deadline fixed so
+            // slow stragglers can still trigger early close.
+            if batch_progress
+                && let Some(duration) = deadline_duration
+                && (request.n == 1 || !self.choices.values().any(SavantResult::stopped))
+            {
+                deadline = Instant::now().checked_add(duration);
             }
             if close_at.is_none()
                 && let Some(target) = target

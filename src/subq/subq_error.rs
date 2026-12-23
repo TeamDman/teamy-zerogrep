@@ -18,7 +18,14 @@ pub enum SubqError {
         attempts: usize,
         retry_after_s: Option<f64>,
     },
-    Deadline,
+    Deadline {
+        deadline_s: f64,
+        elapsed_s: f64,
+        received_headers: bool,
+        reasoning_chars: usize,
+        content_chars: usize,
+        ttft_s: Option<f64>,
+    },
     StreamIncomplete,
     Truncated,
     Parse(String),
@@ -177,7 +184,38 @@ impl fmt::Display for SubqError {
                 }
                 Ok(())
             }
-            Self::Deadline => f.write_str("Savant did not start answering before the deadline"),
+            Self::Deadline {
+                deadline_s,
+                elapsed_s,
+                received_headers,
+                reasoning_chars,
+                content_chars,
+                ttft_s,
+            } => {
+                if !received_headers {
+                    write!(
+                        f,
+                        "Savant did not return HTTP headers within {deadline_s:.1}s (elapsed {elapsed_s:.1}s)"
+                    )
+                } else if *reasoning_chars > 0 || *content_chars > 0 {
+                    if let Some(ttft) = ttft_s {
+                        write!(
+                            f,
+                            "Savant stream stalled for {deadline_s:.1}s after {elapsed_s:.1}s (ttft {ttft:.1}s, reasoning_chars={reasoning_chars}, content_chars={content_chars})"
+                        )
+                    } else {
+                        write!(
+                            f,
+                            "Savant stream stalled for {deadline_s:.1}s after {elapsed_s:.1}s (reasoning_chars={reasoning_chars}, content_chars={content_chars})"
+                        )
+                    }
+                } else {
+                    write!(
+                        f,
+                        "Savant opened stream without sending tokens within {deadline_s:.1}s (elapsed {elapsed_s:.1}s)"
+                    )
+                }
+            }
             Self::StreamIncomplete => f.write_str("Savant SSE stream ended before [DONE]"),
             Self::Truncated => f.write_str("Savant returned empty or truncated output"),
             Self::Parse(msg) => write!(f, "Invalid SubQ response: {msg}"),
