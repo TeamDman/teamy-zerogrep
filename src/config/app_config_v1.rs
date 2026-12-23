@@ -19,9 +19,9 @@ impl Default for AppConfigV1 {
     fn default() -> Self {
         Self {
             schema_version: 1,
-            subq_base_url: "https://api.subq.ai/v1".into(),
-            savant_model: "subq-savant-1.4".into(),
-            snap_model: "subq-snap-1.3".into(),
+            subq_base_url: crate::subq::SUBQ_BASE_URL.into(),
+            savant_model: crate::subq::SAVANT_MODEL.into(),
+            snap_model: crate::subq::SNAP_MODEL.into(),
             max_context_tokens: TokenBudget::default().get(),
             request_timeout_secs: 900,
             max_input_tpm: 4_200_000,

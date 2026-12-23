@@ -1,5 +1,5 @@
 pub const SUBQ_BASE_URL: &str = "https://api.subq.ai/v1";
-pub const SAVANT_MODEL: &str = "subq-savant-1.4";
+pub const SAVANT_MODEL: &str = "subq-savant-1.5";
 pub const SNAP_MODEL: &str = "subq-snap-1.3";
 pub const SNAP_PATH: &str = "/systemone";
 pub const FORBIDDEN_MODEL_ALIASES: &[&str] = &["subq-savant-latest", "subq-snap-latest"];

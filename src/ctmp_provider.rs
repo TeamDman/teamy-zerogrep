@@ -99,9 +99,7 @@ use crate::paths::CacheHome;
 use crate::paths::CleanResult;
 use crate::paths::clean_cache;
 use crate::session::SessionStore;
-use crate::subq::SAVANT_MODEL;
 use crate::subq::SNAP_MAX_CONTEXT_TOKENS;
-use crate::subq::SNAP_MODEL;
 use crate::subq::SubqRuntime;
 use crate::verify::Adjudication;
 use crate::verify::GroundingStats;
@@ -419,11 +417,10 @@ fn registration() -> Result<Manifest> {
 
 fn list_models_for_config(config: &AppConfig) -> ModelBackendListResponse {
     let savant_id = config.values.savant_model.clone();
-    let savant_display = if savant_id == SAVANT_MODEL {
-        "SubQ Savant 1.4".to_owned()
-    } else {
-        format!("SubQ Savant ({savant_id})")
-    };
+    let savant_display = savant_id.strip_prefix("subq-savant-").map_or_else(
+        || format!("SubQ Savant ({savant_id})"),
+        |version| format!("SubQ Savant {version}"),
+    );
     let configured_context = u64::from(config.values.max_context_tokens);
     let mut models = vec![ModelBackendInfo {
         id: savant_id.clone(),
@@ -440,11 +437,10 @@ fn list_models_for_config(config: &AppConfig) -> ModelBackendListResponse {
 
     let snap_id = config.values.snap_model.clone();
     if snap_id != savant_id {
-        let snap_display = if snap_id == SNAP_MODEL {
-            "SubQ Snap 1.3".to_owned()
-        } else {
-            format!("SubQ Snap ({snap_id})")
-        };
+        let snap_display = snap_id.strip_prefix("subq-snap-").map_or_else(
+            || format!("SubQ Snap ({snap_id})"),
+            |version| format!("SubQ Snap {version}"),
+        );
         let snap_context = SNAP_MAX_CONTEXT_TOKENS as u64;
         models.push(ModelBackendInfo {
             id: snap_id,
@@ -1051,6 +1047,8 @@ pub(crate) fn run(flag: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subq::SAVANT_MODEL;
+    use crate::subq::SNAP_MODEL;
     use cloud_terrastodon_ctmp::MODEL_BACKEND_CHAT_FRAME_TYPE_ID;
     use cloud_terrastodon_ctmp::MODEL_BACKEND_CHAT_REQUEST_TYPE_ID;
     use cloud_terrastodon_ctmp::MODEL_BACKEND_LIST_TYPE_ID;

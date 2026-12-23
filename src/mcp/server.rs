@@ -217,7 +217,7 @@ impl McpServer {
 
     fn initialize(params: &VObject) -> Result<Value, JsonRpcError> {
         const INSTRUCTIONS: &str = concat!(
-            "teamy-zerogrep manages stateful single- and multi-repo Repo-RAM sessions for SubQ Savant 1.4 and Snap 1.3. ",
+            "teamy-zerogrep manages stateful single- and multi-repo Repo-RAM sessions for SubQ Savant 1.5 and Snap 1.3. ",
             "Call zerogrep_login before using SubQ-backed analysis tools (session tools and local symbol/ast-grep matches work offline). ",
             "Every analysis call requires an explicit session_id or explicit absolute roots (never implicit CWD). ",
             "Use zerogrep_surgical_brief before grepping, zerogrep_verify_change before finishing edits, and zerogrep_session_add_root to grow warmed multi-repo sessions without busting the prefix cache."

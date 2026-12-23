@@ -1,6 +1,6 @@
 # teamy-zerogrep
 
-TeamyStyle Rust CLI and stateful multi-repo MCP server for ZeroGrep KV-stable "Repo RAM" (SubQ Savant 1.4), whole-repository calibrated sweeps and localization (SubQ Snap 1.3), and disk-verified grounding.
+TeamyStyle Rust CLI and stateful multi-repo MCP server for ZeroGrep KV-stable "Repo RAM" (SubQ Savant 1.5), whole-repository calibrated sweeps and localization (SubQ Snap 1.3), and disk-verified grounding.
 
 ## Design goals
 

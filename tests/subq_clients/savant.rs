@@ -222,7 +222,7 @@ async fn savant_rejects_invalid_payloads_before_dispatch() -> eyre::Result<()> {
     valid.messages[2].content = "changed question".into();
     let payload = savant.build_payload(&valid)?;
     let object = payload.as_object().unwrap();
-    assert_eq!(object["model"], value!("subq-savant-1.4"));
+    assert_eq!(object["model"], value!("subq-savant-1.5"));
     assert_eq!(object["prompt_cache_key"], Value::from(expected));
     assert_eq!(object["max_tokens"], value!(20000));
     assert_eq!(object["n"], value!(8));
