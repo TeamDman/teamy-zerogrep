@@ -8,8 +8,10 @@ use std::env::{self};
 use std::fmt;
 use std::pin::Pin;
 use teamy_cancellation::CancellationScope;
+
 pub struct EnvSubqCredentialProvider {
     reader: Box<dyn Fn() -> Result<String, VarError> + Send + Sync>,
+    destination: Option<String>,
 }
 
 impl fmt::Debug for EnvSubqCredentialProvider {
@@ -28,7 +30,13 @@ impl EnvSubqCredentialProvider {
     pub fn new(reader: impl Fn() -> Result<String, VarError> + Send + Sync + 'static) -> Self {
         Self {
             reader: Box::new(reader),
+            destination: None,
         }
+    }
+
+    pub(crate) fn with_destination(mut self, destination: &str) -> Self {
+        self.destination = Some(destination.to_owned());
+        self
     }
 }
 
@@ -48,8 +56,10 @@ impl SubqCredentialProvider for EnvSubqCredentialProvider {
             Ok(LeasedApiKey {
                 key: SubqApiKey::new(value)?,
                 provider: CredentialProviderKind::Env,
+                destination: self.destination.clone(),
                 lease_id: None,
                 expires_at_unix_ms: None,
+                monotonic_deadline: None,
             })
         })
     }

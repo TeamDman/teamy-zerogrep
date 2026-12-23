@@ -53,11 +53,10 @@ impl AuthSessionStore {
                 return Err(CredentialError::Cancelled);
             }
             let mut state = self.state.write().await;
-            let now = Self::now_unix_ms();
-            if session.expired(now) {
+            let report = session.report(Self::now_unix_ms());
+            if !report.logged_in {
                 return Err(CredentialError::LeaseExpired);
             }
-            let report = session.report(now);
             *state = Some(session);
             Ok(report)
         });
@@ -71,11 +70,34 @@ impl AuthSessionStore {
     /// # Errors
     /// Requires explicit login and rejects an expired broker lease.
     pub async fn require_api_key(&self, now_unix_ms: u64) -> Result<SubqApiKey, CredentialError> {
+        self.checked_key(None, now_unix_ms).await
+    }
+
+    /// Check the current lease immediately before authorizing a request.
+    ///
+    /// # Errors
+    /// Requires login, an unexpired strict lease and a URL within the authorized base.
+    pub async fn require_api_key_for(
+        &self,
+        destination_url: &str,
+        now_unix_ms: u64,
+    ) -> Result<SubqApiKey, CredentialError> {
+        self.checked_key(Some(destination_url), now_unix_ms).await
+    }
+
+    async fn checked_key(
+        &self,
+        destination_url: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<SubqApiKey, CredentialError> {
         let mut state = self.state.write().await;
         let session = state.as_ref().ok_or(CredentialError::NotLoggedIn)?;
         if session.expired(now_unix_ms) {
             *state = None;
             return Err(CredentialError::LeaseExpired);
+        }
+        if let Some(requested) = destination_url {
+            session.lease.check_destination(requested)?;
         }
         Ok(session.lease.key.clone())
     }
@@ -104,8 +126,99 @@ mod tests {
     use CredentialCacheMode::BrokerLease;
     use CredentialCacheMode::ProcessSession;
     use std::sync::atomic::Ordering;
+    use std::time::Instant;
     use teamy_cancellation::CancellationToken;
     use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn bound_key_requires_the_same_origin_and_base_path() -> eyre::Result<()> {
+        CancellationToken::new()
+            .cancellable_scope(|scope| async move {
+                let store = AuthSessionStore::default();
+                let base = "https://api.subq.ai/v1";
+                let fake = FakeProvider {
+                    destination: Some(base.into()),
+                    ..FakeProvider::default()
+                };
+                assert_eq!(
+                    store.require_api_key_for(base, 0).await.unwrap_err(),
+                    CredentialError::NotLoggedIn
+                );
+                for mode in [ProcessSession, BrokerLease] {
+                    store.login(&fake, mode, &scope).await?;
+                    for url in [
+                        "https://other.example/v1/chat/completions",
+                        "https://api.subq.ai:8443/v1/chat/completions",
+                        "http://api.subq.ai:443/v1/chat/completions",
+                        "https://api.subq.ai/v10/chat/completions",
+                        "https://api.subq.ai/v1/../v2/systemone",
+                        "https://api.subq.ai/v1/%2e%2e/systemone",
+                        "invalid URL",
+                    ] {
+                        assert_eq!(
+                            store.require_api_key_for(url, 0).await.unwrap_err(),
+                            CredentialError::DestinationMismatch {
+                                authorized: base.into(),
+                                requested: url.into(),
+                            }
+                        );
+                    }
+                    for url in [
+                        base,
+                        "https://api.subq.ai/v1/chat/completions",
+                        "https://api.subq.ai/v1/systemone",
+                        "https://API.SUBQ.AI:443/v1/./systemone",
+                    ] {
+                        store.require_api_key_for(url, 0).await?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn wall_clock_rollback_cannot_extend_a_strict_lease() -> eyre::Result<()> {
+        CancellationToken::new()
+            .cancellable_scope(|scope| async move {
+                let store = AuthSessionStore::default();
+                let expired = FakeProvider {
+                    monotonic_deadline: Some(Instant::now()),
+                    ..FakeProvider::default()
+                };
+                assert_eq!(
+                    store
+                        .login(&expired, BrokerLease, &scope)
+                        .await
+                        .unwrap_err(),
+                    CredentialError::LeaseExpired
+                );
+                for mode in [BrokerLease, ProcessSession] {
+                    store.login(&FakeProvider::default(), mode, &scope).await?;
+                    // Expire the lease after login, keeping its wall deadline at u64::MAX.
+                    let mut state = store.state.write().await;
+                    state.as_mut().unwrap().lease.monotonic_deadline = Some(Instant::now());
+                    drop(state);
+                    let status = store.status(0).await;
+                    assert!(!status.lease_valid);
+                    assert_eq!(status.logged_in, mode == ProcessSession);
+                    let key = store
+                        .require_api_key_for("https://api.subq.ai/v1/systemone", 0)
+                        .await;
+                    if mode == BrokerLease {
+                        assert_eq!(key.unwrap_err(), CredentialError::LeaseExpired);
+                        assert_eq!(
+                            store.require_api_key(0).await.unwrap_err(),
+                            CredentialError::NotLoggedIn
+                        );
+                    } else {
+                        key?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
 
     #[tokio::test]
     async fn logout_invalidates_in_flight_login() -> eyre::Result<()> {

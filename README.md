@@ -29,7 +29,6 @@ cargo run -- --help
 cargo run -- --version
 cargo run -- home show
 cargo run -- --output-format json cache show
-cargo run -- cache clean
 ```
 
 ### Warm a session or calibrate token estimates
@@ -45,6 +44,27 @@ cargo run -- calibrate --session my-session --login
 
 `warm` creates or reuses an automatic session for explicit roots, or refreshes an existing named session. Its report includes the session ID and prompt cache key. `calibrate` samples current files for explicit roots or the saved base snapshot for a session. It saves the fitted multiplier to `calibration.json` under the cache directory by default. `--no-persist` still sends both calibration requests.
 
+### Cache
+
+Use `teamy-zerogrep cache show` to check the cache location before running `teamy-zerogrep cache clean`. Cleaning removes only recognized `teamy-zerogrep` artifacts, including saved sessions and calibration data. It refuses filesystem roots, Git checkouts and directories containing unrelated entries.
+
+### Windows Teamy Broker
+
+Run `teamy-broker setup` once before the first login. Configure the account and secret reference, then check readiness without requesting a key.
+
+```powershell
+teamy-broker setup
+teamy-zerogrep config credential set --provider teamy-broker --broker-account "<account>" --broker-secret-ref "op://<vault>/<item>/<field>"
+teamy-zerogrep doctor --root .
+```
+
+At login, `teamy-zerogrep` connects to an existing daemon or discovers and starts `teamy-broker.exe` alongside `teamy-zerogrep.exe` or on `PATH`. To override discovery, run `teamy-zerogrep config credential set --broker-executable "C:\Tools\teamy-broker.exe"` with an absolute path. You can also start the daemon yourself with `teamy-broker start`.
+
+Choose a credential lifetime with `teamy-zerogrep config credential set --cache-mode <mode>`.
+
+- `--cache-mode process-session` is the default. The server keeps the key in memory until logout or process exit so you can keep working without another approval every 15 minutes.
+- `--cache-mode broker-lease` enforces the broker's 15-minute lease. The key expires when either the wall clock or the monotonic timer reaches the deadline. Call `zerogrep_login` again to resume remote work.
+
 ## Antigravity / MCP Server Setup
 
 Put `teamy-zerogrep` on the launcher's `PATH`. Merge the `zerogrep` entry into `~/.gemini/config/mcp_config.json` and restart the server.
@@ -54,17 +74,16 @@ Put `teamy-zerogrep` on the launcher's `PATH`. Merge the `zerogrep` entry into `
   "mcpServers": {
     "zerogrep": {
       "command": "teamy-zerogrep",
-      "args": ["mcp", "serve"]
+      "args": ["mcp", "serve"],
+      "timeoutSeconds": 600
     }
   }
 }
 ```
 
-For the default environment provider, make `SUBQ_API_KEY` available to the server process. On Windows you can instead configure Teamy Broker once with a secret reference and omit the environment variable.
+Antigravity's default timeout of 180 seconds can expire during a slow broker approval or a Savant or Snap operation on a large repository. The example allows 10 minutes.
 
-```sh
-teamy-zerogrep config credential set --provider teamy-broker --broker-account "<account>" --broker-secret-ref "op://<vault>/<item>/<field>"
-```
+For the default environment provider, make `SUBQ_API_KEY` available to the server process. On Windows you can configure [Teamy Broker](#windows-teamy-broker) and omit the environment variable. The server reads configuration once at startup. Restart it to apply changes to the endpoint, provider or cache mode, even if you log out and back in.
 
 Every server starts logged out. Session management, `zerogrep://sessions`, `zerogrep://auth` and local symbol or ast-grep matches work offline. SubQ calls send repository content to the configured endpoint and can incur charges.
 
@@ -75,6 +94,16 @@ Every server starts logged out. Session management, `zerogrep://sessions`, `zero
 5. Add a checkout with `zerogrep_session_add_root` and `{"session_id":"project","root":"shared=<absolute-shared-path>"}`. A warmed session records this addition and later file edits as deltas.
 
 **After a restart**, call `zerogrep_login` again and reuse the same session ID and state directory. The default location is `sessions` under the cache directory. To override it, append `"--state-dir", "<absolute-state-path>"` to `args`. With the same prompt version, the saved base messages, `prefix_sha256` and `prompt_cache_key` stay byte-identical across restarts. Repacking or compacting can change the prefix. Provider-side cache retention is independent. Credentials, the last task and sweep history live only in memory.
+
+### Removing a root
+
+By default, `zerogrep_session_remove_root` and `session root remove` append deletion deltas to a warmed session to preserve prefix cache hits. **Prior content remains in the frozen prefix** and can still be sent with later requests.
+
+For confidential removals, rebuild the prefix from the remaining roots. Pass `{"session_id":"project","alias":"shared","repack":true}` to `zerogrep_session_remove_root` or run `teamy-zerogrep session root remove --id project --alias shared --repack`. Using `promote_to` or `--promote-to` preserves the original session, including its old prefix.
+
+### SubQ data retention
+
+Snap requests to `/systemone` send `"store": false` by default. Your SubQ organization controls Chat Completions retention, including Zero Data Retention (ZDR). Confirm those settings before sending confidential repositories. Repacking a session cannot retract content already sent to SubQ.
 
 ## Quality gate
 

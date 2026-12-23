@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
+const NEAR_LIMIT: usize = 40;
+
 #[derive(Debug, Clone, Default, Facet)]
 pub struct SweepReport {
     pub rule: String,
@@ -33,12 +35,22 @@ fn render(out: &mut String, v: &SweptFunction) {
 }
 
 impl SweepReport {
+    fn unlisted_near<'a>(
+        &'a self,
+        rule: &'a str,
+        listed: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a SweptFunction> {
+        self.near
+            .iter()
+            .filter(move |v| !listed.contains(&v.key_for_rule(rule)))
+    }
+
     #[must_use]
-    pub fn keys(&self) -> BTreeSet<String> {
+    pub fn rendered_keys(&self, rule: &str, already_listed: &BTreeSet<String>) -> BTreeSet<String> {
         self.flagged
             .iter()
-            .chain(&self.near)
-            .map(SweptFunction::key)
+            .chain(self.unlisted_near(rule, already_listed).take(NEAR_LIMIT))
+            .map(|v| v.key_for_rule(rule))
             .collect()
     }
 
@@ -65,7 +77,7 @@ impl SweepReport {
         }
         let mut again = BTreeMap::new();
         for v in &self.flagged {
-            if listed.contains(&v.key()) {
+            if listed.contains(&v.key_for_rule(rule)) {
                 again
                     .entry(&v.unit.file)
                     .or_insert_with(Vec::new)
@@ -80,18 +92,15 @@ impl SweepReport {
                 let _ = writeln!(out, "- `{path}` {}", names.join(", "));
             }
         }
-        let near = self
-            .near
-            .iter()
-            .filter(|v| !listed.contains(&v.key()))
-            .collect::<Vec<_>>();
-        if !near.is_empty() {
+        let mut near = self.unlisted_near(rule, listed).peekable();
+        if near.peek().is_some() {
             out.push_str("\n## Near misses (0.20 to below 0.50)\n\n");
-            for v in near.iter().take(40) {
+            for v in near.by_ref().take(NEAR_LIMIT) {
                 render(&mut out, v);
             }
-            if near.len() > 40 {
-                let _ = writeln!(out, "- … and {} more near misses", near.len() - 40);
+            let remaining = near.count();
+            if remaining > 0 {
+                let _ = writeln!(out, "- … and {remaining} more near misses");
             }
         }
         out

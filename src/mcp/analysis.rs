@@ -237,7 +237,8 @@ fn render_locate(report: &LocateReport) -> String {
 
 fn render_sweep(report: &SweepReport, session: &mut SessionRuntime) -> String {
     let body = report.to_markdown(&report.rule, &session.listed_sweeps);
-    session.listed_sweeps.extend(report.keys());
+    let rendered = report.rendered_keys(&report.rule, &session.listed_sweeps);
+    session.listed_sweeps.extend(rendered);
     with_context_note(
         body,
         report
@@ -335,25 +336,30 @@ mod tests {
         Ok(())
     }
 
+    fn swept_function(name: &str, score: f64) -> SweptFunction {
+        SweptFunction {
+            unit: FunctionUnit {
+                file: "lib.rs".into(),
+                qualname: name.into(),
+                start: 1,
+                end: 2,
+                kind: "function".into(),
+                first: 1,
+            },
+            score,
+            first_pass: score,
+            conditions: vec![],
+            confirmed: None,
+            evidence: "sample evidence".into(),
+        }
+    }
+
     #[test]
-    fn routed_and_direct_sweeps_share_one_session_history() -> eyre::Result<()> {
+    fn routed_and_direct_sweeps_share_history_only_for_the_same_rule() -> eyre::Result<()> {
         let mut session = SessionRuntime::new(SessionId::new("sample")?);
-        let report = SweepReport {
-            flagged: vec![SweptFunction {
-                unit: FunctionUnit {
-                    file: "lib.rs".into(),
-                    qualname: "lookup".into(),
-                    start: 1,
-                    end: 2,
-                    kind: "function".into(),
-                    first: 1,
-                },
-                score: 0.9,
-                first_pass: 0.9,
-                conditions: vec![],
-                confirmed: None,
-                evidence: "sample evidence".into(),
-            }],
+        let mut report = SweepReport {
+            rule: "missing check".into(),
+            flagged: vec![swept_function("lookup", 0.9)],
             ..Default::default()
         };
         let query = AskReport::Sweep {
@@ -365,10 +371,39 @@ mod tests {
             result: Box::new(report.clone()),
         };
         assert!(render_query(&query, &mut session).contains("sample evidence"));
-        assert_eq!(session.listed_sweeps, report.keys());
+        assert_eq!(session.listed_sweeps.len(), 1);
+        report.rule = "  missing check\n".into();
         let next = render_sweep(&report, &mut session);
         assert!(next.contains("Flagged again"));
         assert!(!next.contains("sample evidence"));
+        report.rule = "missing documentation".into();
+        let different = render_sweep(&report, &mut session);
+        assert!(!different.contains("Flagged again"));
+        assert!(different.contains("sample evidence"));
+        assert_eq!(session.listed_sweeps.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_history_leaves_unrendered_near_misses_for_the_next_call() -> eyre::Result<()> {
+        let mut session = SessionRuntime::new(SessionId::new("sample")?);
+        let report = SweepReport {
+            rule: "missing check".into(),
+            flagged: vec![swept_function("flagged", 0.9)],
+            near: (1..=41)
+                .map(|i| swept_function(&format!("lookup_{i}"), 0.3))
+                .collect(),
+            ..Default::default()
+        };
+        let first = render_sweep(&report, &mut session);
+        assert!(first.contains("lookup_40"));
+        assert!(!first.contains("lookup_41"));
+        assert_eq!(session.listed_sweeps.len(), 41);
+        let next = render_sweep(&report, &mut session);
+        assert!(!next.contains("lookup_40"));
+        assert!(next.contains("lookup_41"));
+        assert_eq!(session.listed_sweeps.len(), 42);
+        assert!(!render_sweep(&report, &mut session).contains("Near misses"));
         Ok(())
     }
 

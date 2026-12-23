@@ -4,6 +4,7 @@ use super::logged_in;
 use facet_value::VObject;
 use facet_value::Value;
 use facet_value::value;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use teamy_cancellation::CancellationScope;
@@ -258,9 +259,13 @@ async fn named_sweep_filters_path_components_and_confirms_flagged_and_borderline
             assert_eq!((fast.functions_judged, fast.files_judged), (2, 1));
             assert_eq!(fast.flagged.len(), 1);
             assert_eq!(fast.near.len(), 1);
-            assert!(fast.keys().contains("app/src/lib.rs::lookup@1"));
+            let unit = &fast.flagged[0].unit;
+            assert_eq!(unit.file, "app/src/lib.rs");
+            assert_eq!(unit.qualname, "lookup");
+            assert_eq!(unit.start, 1);
+            let listed = fast.rendered_keys(&request.rule, &BTreeSet::new());
             assert!(
-                fast.to_markdown(&request.rule, &fast.keys())
+                fast.to_markdown(&request.rule, &listed)
                     .contains("Flagged again")
             );
             request.confirm = true;

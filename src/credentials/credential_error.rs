@@ -8,6 +8,10 @@ pub enum CredentialError {
     IncompleteBrokerConfig(String),
     BrokerDenied(String),
     BrokerUnavailable(String),
+    DestinationMismatch {
+        authorized: String,
+        requested: String,
+    },
     LeaseExpired,
     InvalidKey,
     Cancelled,
@@ -36,6 +40,10 @@ impl fmt::Display for CredentialError {
                 f.write_str("Broker unavailable. Check the broker service.")
             }
             Self::BrokerUnavailable(detail) => write!(f, "Broker unavailable: {detail}"),
+            Self::DestinationMismatch { authorized, requested } => write!(
+                f,
+                "Acquired credential is bound to {authorized}, refusing request to {requested}. Restart or re-authenticate."
+            ),
             Self::LeaseExpired => {
                 f.write_str("Credential lease expired. Pass --login to run auth login again, or call zerogrep_login in the MCP session.")
             }

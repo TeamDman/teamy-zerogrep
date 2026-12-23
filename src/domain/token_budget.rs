@@ -3,12 +3,15 @@
 pub struct TokenBudget(u32);
 
 impl TokenBudget {
+    pub(crate) const MAX: u32 = 3_350_000;
+
     /// # Errors
     /// Rejects budgets outside the supported SubQ context range.
     pub fn new(tokens: u32) -> eyre::Result<Self> {
         eyre::ensure!(
-            (1..=3_350_000).contains(&tokens),
-            "max_context_tokens must be in 1..=3350000"
+            (1..=Self::MAX).contains(&tokens),
+            "max_context_tokens must be in 1..={}",
+            Self::MAX
         );
         Ok(Self(tokens))
     }

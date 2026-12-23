@@ -12,7 +12,9 @@ use facet_value::value;
 use futures_util::FutureExt;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 use teamy_cancellation::CancellationError;
 use teamy_cancellation::CancellationScope;
 use teamy_cancellation::CancellationToken;
@@ -20,6 +22,11 @@ use tokio::io::AsyncBufRead;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio::time::sleep_until;
+use tokio::time::timeout;
+
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// One stdio connection. Only the connection loop owns the output stream.
 #[derive(Debug)]
@@ -30,15 +37,29 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    /// Read newline-delimited requests and drain accepted calls at EOF.
+    /// Read newline-delimited requests and allow two seconds for replies at EOF.
     ///
     /// # Errors
     /// Returns transport I/O and response serialization failures.
     pub async fn serve(
         state: Arc<McpState>,
+        reader: impl AsyncBufRead + Unpin,
+        writer: impl AsyncWrite + Send + Unpin + 'static,
+        cancellation: &CancellationScope,
+    ) -> eyre::Result<()> {
+        Self::serve_with_eof_grace(state, reader, writer, cancellation, SHUTDOWN_GRACE).await
+    }
+
+    /// After EOF, drain replies for the supplied grace period before cancelling workers.
+    ///
+    /// # Errors
+    /// Returns transport I/O and response serialization failures.
+    pub async fn serve_with_eof_grace(
+        state: Arc<McpState>,
         mut reader: impl AsyncBufRead + Unpin,
         mut writer: impl AsyncWrite + Send + Unpin + 'static,
         cancellation: &CancellationScope,
+        eof_grace: Duration,
     ) -> eyre::Result<()> {
         let (completed, mut replies) = mpsc::channel(16);
         let mut server = Self {
@@ -48,13 +69,12 @@ impl McpServer {
         };
         let mut line = Vec::new();
         let mut reading = true;
+        let mut eof_deadline = None;
         while reading || !server.pending.is_empty() {
+            let mut shutdown = pin!(Self::shutdown_requested(cancellation, eof_deadline));
             let reply = tokio::select! {
                 biased;
-                () = cancellation.cancelled(), if reading => {
-                    reading = false;
-                    continue;
-                }
+                () = &mut shutdown => break,
                 Some(reply) = replies.recv() => {
                     let token = server.pending.remove(&reply.id);
                     // MCP cancellation is a notification. A cancelled call needs
@@ -67,6 +87,13 @@ impl McpServer {
                 count = reader.read_until(b'\n', &mut line), if reading => {
                     if count? == 0 {
                         reading = false;
+                        if !server.pending.is_empty() {
+                            eof_deadline = Some(Instant::now() + eof_grace);
+                        }
+                        continue;
+                    }
+                    if line.trim_ascii().is_empty() {
+                        line.clear();
                         continue;
                     }
                     // read_until preserves a partial line across select! polls.
@@ -83,9 +110,55 @@ impl McpServer {
                     }
                 }
             };
-            reply.write_to(&mut writer).await?;
+            // The same deadline also bounds a stalled stdout while draining.
+            tokio::select! {
+                biased;
+                () = shutdown => break,
+                result = reply.write_to(&mut writer) => result?,
+            }
+        }
+        if !server.pending.is_empty() {
+            server
+                .cancel_and_drain(&mut replies, eof_grace.min(SHUTDOWN_GRACE))
+                .await;
         }
         Ok(())
+    }
+
+    async fn shutdown_requested(cancellation: &CancellationScope, eof_deadline: Option<Instant>) {
+        if let Some(deadline) = eof_deadline {
+            tokio::select! {
+                () = cancellation.cancelled() => {}
+                () = sleep_until(deadline) => {}
+            }
+        } else {
+            cancellation.cancelled().await;
+        }
+    }
+
+    async fn cancel_and_drain(
+        &mut self,
+        replies: &mut mpsc::Receiver<JsonRpcResponse>,
+        grace: Duration,
+    ) {
+        for token in self.pending.values() {
+            token.request_cancel("MCP stdin closed");
+        }
+        // A reply acknowledges that the worker has released its session lock.
+        let drain = async {
+            while !self.pending.is_empty() {
+                let Some(reply) = replies.recv().await else {
+                    break;
+                };
+                self.pending.remove(&reply.id);
+            }
+        };
+        if timeout(grace, drain).await.is_err() {
+            tracing::warn!(
+                pending = self.pending.len(),
+                "MCP workers still exiting after cancellation"
+            );
+        }
     }
 
     fn accept(
@@ -150,7 +223,7 @@ impl McpServer {
             "Use zerogrep_surgical_brief before grepping, zerogrep_verify_change before finishing edits, and zerogrep_session_add_root to grow warmed multi-repo sessions without busting the prefix cache."
         );
         let version = match json_rpc::string(params, "protocolVersion") {
-            Some(version @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => version,
+            Some(version @ ("2024-11-05" | "2025-06-18" | "2025-11-25")) => version,
             None if params.contains_key("protocolVersion") => {
                 return Err(JsonRpcError::INVALID_PARAMS);
             }
@@ -181,12 +254,16 @@ impl McpServer {
                 .map_err(|_error| JsonRpcError::INTERNAL);
         }
         let name = json_rpc::string(params, "name").ok_or(JsonRpcError::INVALID_PARAMS)?;
+        let tool = tool_registry::lookup(name).map_err(|_error| JsonRpcError::INVALID_PARAMS)?;
         let empty = value!({});
-        let arguments = params.get("arguments").unwrap_or(&empty);
+        let arguments = params
+            .get("arguments")
+            .filter(|value| !value.is_null())
+            .unwrap_or(&empty);
         if !arguments.is_object() {
             return Err(JsonRpcError::INVALID_PARAMS);
         }
-        Ok(tool_dispatch::call(state, name, arguments, cancellation).await)
+        Ok(tool_dispatch::call(state, tool, arguments, cancellation).await)
     }
 }
 
@@ -216,6 +293,73 @@ mod tests {
             None,
             &AppConfig::default(),
         )?))
+    }
+
+    #[test]
+    fn initialize_negotiates_only_revisions_without_batch_support() {
+        for (proposed, negotiated) in [
+            ("2024-11-05", "2024-11-05"),
+            ("2025-03-26", "2025-11-25"),
+            ("2025-06-18", "2025-06-18"),
+            ("2025-11-25", "2025-11-25"),
+        ] {
+            let params = value!({"protocolVersion":(proposed)});
+            let result = McpServer::initialize(params.as_object().unwrap()).unwrap();
+            assert_eq!(
+                result.as_object().unwrap()["protocolVersion"],
+                value!((negotiated))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blank_lines_are_silent_and_null_params_mean_no_parameters() -> eyre::Result<()> {
+        let temp = TempDir::new()?;
+        let state = state(&temp)?;
+        let input =
+            b"\n \t\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":null}\n  \n";
+        let (mut client, writer) = duplex(4096);
+        CancellationToken::new()
+            .with_async_scope(|scope| async move {
+                McpServer::serve(state, input.as_slice(), writer, &scope).await
+            })
+            .await?;
+        let mut frames = String::new();
+        client.read_to_string(&mut frames).await?;
+        assert_eq!(frames.lines().count(), 1);
+        let response: Value = facet_json::from_str(&frames)?;
+        assert_eq!(response, value!({"jsonrpc":"2.0","id":1,"result":{}}));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eof_gives_queued_work_a_bounded_grace_then_waits_for_cancellation() -> eyre::Result<()>
+    {
+        use crate::domain::SessionId;
+        use tokio::io::sink;
+
+        let temp = TempDir::new()?;
+        let state = state(&temp)?;
+        let input = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"zerogrep_session_status","arguments":{"session_id":"busy"}}}
+"#;
+        CancellationToken::new()
+            .with_async_scope(|scope| async move {
+                let _held = state.lock_session(&SessionId::new("busy")?, &scope).await?;
+                let grace = Duration::from_millis(50);
+                let started = Instant::now();
+                let serve = McpServer::serve_with_eof_grace(
+                    Arc::clone(&state),
+                    input.as_slice(),
+                    sink(),
+                    &scope,
+                    grace,
+                );
+                timeout(Duration::from_secs(1), serve).await??;
+                assert!(started.elapsed() >= grace);
+                assert_eq!(Arc::strong_count(&state), 1, "worker still running");
+                eyre::Ok(())
+            })
+            .await
     }
 
     #[tokio::test]

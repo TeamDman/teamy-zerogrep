@@ -63,7 +63,7 @@ pub(super) async fn post(
         .header(CONTENT_TYPE, "application/json")
         .body(body);
     let request = auth
-        .require_api_key(AuthSessionStore::now_unix_ms())
+        .require_api_key_for(url, AuthSessionStore::now_unix_ms())
         .await?
         .expose(|s| request.bearer_auth(s));
     let response = request.send().await?;
@@ -92,6 +92,46 @@ pub(super) async fn post(
         });
     }
     Ok(response)
+}
+
+#[tokio::test]
+async fn post_rechecks_the_destination_after_a_login_change() -> eyre::Result<()> {
+    use crate::config::CredentialCacheMode;
+    use crate::credentials::CredentialError;
+    use crate::credentials::EnvSubqCredentialProvider;
+    use facet_value::value;
+    use teamy_cancellation::CancellationToken;
+
+    CancellationToken::new()
+        .with_async_scope(|scope| async move {
+            let auth = AuthSessionStore::default();
+            let mode = CredentialCacheMode::ProcessSession;
+            let provider = || EnvSubqCredentialProvider::new(|| Ok("synthetic".into()));
+            let url = "http://127.0.0.1:0/v1/systemone";
+            auth.login(
+                &provider().with_destination("http://127.0.0.1:0/v1/"),
+                mode,
+                &scope,
+            )
+            .await?;
+            auth.require_api_key_for(url, 0).await?;
+            auth.login(
+                &provider().with_destination("http://127.0.0.1:0/v2"),
+                mode,
+                &scope,
+            )
+            .await?;
+            let http = Client::builder().no_proxy().build()?;
+            let err = post(&http, url, &auth, &value!({}), 2, &Mutex::default())
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                SubqError::Auth(CredentialError::DestinationMismatch { .. })
+            ));
+            eyre::Ok(())
+        })
+        .await
 }
 
 #[tokio::test(start_paused = true)]

@@ -18,6 +18,21 @@ use std::path::Path;
 use std::process::Command;
 use teamy_cancellation::CancellationScope;
 
+fn broker_executable_available(executable: Option<&str>) -> bool {
+    if let Some(path) = executable {
+        let path = Path::new(path);
+        return path.is_absolute() && path.is_file();
+    }
+    #[cfg(windows)]
+    {
+        teamy_broker_sdk::Client::discover_executable().is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// # Errors
 /// Reports scan, configuration and session load errors.
 pub fn doctor(
@@ -28,12 +43,33 @@ pub fn doctor(
 ) -> eyre::Result<DoctorReport> {
     c.bail_if_cancelled()?;
     let config = AppConfig::load(home)?.values.credential;
-    let provider_ready = match config.provider {
-        CredentialProviderKind::Env => {
-            std::env::var_os("SUBQ_API_KEY").is_some_and(|v| !v.is_empty())
-        }
+    let (provider_ready, broker_executable_available, provider_note) = match config.provider {
+        CredentialProviderKind::Env => (
+            std::env::var_os("SUBQ_API_KEY").is_some_and(|v| !v.is_empty()),
+            None,
+            None,
+        ),
         CredentialProviderKind::TeamyBroker => {
-            config.broker_account.is_some() && config.broker_secret_ref.is_some() && cfg!(windows)
+            let configured = cfg!(windows)
+                && config.broker_account.is_some()
+                && config.broker_secret_ref.is_some();
+            let available = broker_executable_available(config.broker_executable.as_deref());
+            let note = if !cfg!(windows) {
+                "Teamy Broker requires Windows. Use `config credential set --provider env` on this platform."
+            } else if !configured {
+                "Set --broker-account and --broker-secret-ref with `config credential set`."
+            } else if !available && config.broker_executable.is_some() {
+                "Set --broker-executable to the absolute path of an installed teamy-broker.exe file."
+            } else if !available {
+                "Install teamy-broker.exe on PATH or set --broker-executable to its absolute path."
+            } else {
+                "Run `teamy-broker setup` once before the first zerogrep_login. The daemon starts on login or via `teamy-broker start`."
+            };
+            (
+                configured && available,
+                Some(available),
+                Some(note.to_owned()),
+            )
         }
     };
     let tools = ["git", "rg", "ast-grep"]
@@ -89,6 +125,8 @@ pub fn doctor(
         config_valid: true,
         provider: config.provider,
         provider_ready,
+        broker_executable_available,
+        provider_note,
         languages,
         tiers,
         estimated_tokens,

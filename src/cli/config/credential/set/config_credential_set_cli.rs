@@ -25,7 +25,7 @@ pub struct ConfigCredentialSetArgs {
     /// Broker reference, never the API key (for example `op://Vault/Item/Field`).
     #[facet(args::named)]
     pub broker_secret_ref: Option<String>,
-    /// Optional explicit `teamy-broker.exe` path to enable bounded autostart.
+    /// Absolute path to `teamy-broker.exe` to override automatic discovery.
     #[facet(args::named)]
     pub broker_executable: Option<String>,
 }

@@ -3,6 +3,7 @@ use super::LocateRequest;
 use super::LocatedSymbol;
 use super::SnapSweeper;
 use super::SweepUsage;
+use super::SweptFunction;
 use super::analysis_target;
 use super::focus_pack::head;
 use super::locate_ranking::LocateRanking;
@@ -12,6 +13,7 @@ use super::snap_sweeper::LOCATE_FALSE;
 use super::snap_sweeper::LOCATE_TRUE;
 use crate::domain::CommandBudget;
 use crate::domain::RootSet;
+use crate::index::FunctionUnit;
 use crate::index::RepoView;
 use crate::packer::DEFAULT_MAX_DATA_FILE_BYTES;
 use crate::session::Ledger;
@@ -25,6 +27,17 @@ use std::time::Duration;
 use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 use tokio::task::spawn_blocking;
+
+fn hydrate_key(unit: &FunctionUnit) -> (&str, &str, usize, usize) {
+    (&unit.file, &unit.qualname, unit.start, unit.end)
+}
+
+fn hydrate_scores(answers: &[SweptFunction]) -> BTreeMap<(&str, &str, usize, usize), f64> {
+    answers
+        .iter()
+        .map(|v| (hydrate_key(&v.unit), v.score))
+        .collect()
+}
 
 async fn hydrate(
     report: &mut LocateReport,
@@ -78,12 +91,9 @@ async fn hydrate(
         )
         .await?;
     report.snap.merge(usage);
-    let mut scores = BTreeMap::new();
-    for v in answers {
-        scores.insert((v.unit.file, v.unit.start), v.score);
-    }
+    let scores = hydrate_scores(&answers);
     for (_, _, u, symbol) in &mut symbols {
-        symbol.score = scores.get(&(u.file.clone(), u.start)).copied();
+        symbol.score = scores.get(&hydrate_key(u)).copied();
     }
     symbols.sort_by(|a, b| {
         b.3.score
@@ -297,4 +307,32 @@ pub async fn locate(
     report.latency_s = start.elapsed().as_secs_f64();
     timer.finish();
     Ok(report)
+}
+
+#[test]
+fn hydrate_keeps_scores_for_distinct_functions_on_the_same_line() {
+    let answer = |name: &str, end, score| SweptFunction {
+        unit: FunctionUnit {
+            file: "lib.rs".into(),
+            qualname: name.into(),
+            start: 1,
+            end,
+            kind: "function".into(),
+            first: 1,
+        },
+        score,
+        first_pass: score,
+        conditions: vec![],
+        confirmed: None,
+        evidence: String::new(),
+    };
+    let answers = [
+        answer("first", 1, 0.3),
+        answer("second", 1, 0.8),
+        answer("second", 2, 0.5),
+    ];
+    let scores = hydrate_scores(&answers);
+    for answer in &answers {
+        assert_eq!(scores.get(&hydrate_key(&answer.unit)), Some(&answer.score));
+    }
 }

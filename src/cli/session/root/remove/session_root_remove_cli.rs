@@ -20,7 +20,7 @@ pub struct SessionRootRemoveArgs {
     /// Alias of the root to remove.
     #[facet(args::named)]
     pub alias: String,
-    /// Replace the base snapshot even if the session is warmed.
+    /// Rebuild the prefix to scrub removed content. Warm sessions otherwise keep it and append deletion deltas.
     #[facet(args::named, default)]
     pub repack: bool,
     /// Save changes in a new named session and preserve the original.

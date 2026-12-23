@@ -42,7 +42,10 @@ impl JsonRpcRequest {
         let method = json_rpc::string(fields, "method")
             .ok_or_else(bad_envelope)?
             .to_owned();
-        let params = fields.remove("params").unwrap_or_else(|| value!({}));
+        let params = fields
+            .remove("params")
+            .filter(|value| !value.is_null())
+            .unwrap_or_else(|| value!({}));
         Ok(Self { id, method, params })
     }
 }

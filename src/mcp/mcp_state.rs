@@ -15,6 +15,7 @@ use crate::paths::CacheHome;
 use crate::session::SessionStore;
 use crate::subq::SubqRuntime;
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use teamy_cancellation::CancellationScope;
@@ -23,22 +24,32 @@ use tokio::sync::OwnedMutexGuard;
 use tokio::sync::RwLock;
 use tokio::task::spawn_blocking;
 
-#[derive(Debug)]
 pub struct McpState {
-    pub(super) app_home: AppHome,
+    pub(super) config: AppConfig,
     pub(super) cache_home: CacheHome,
     pub(super) state_dir: Option<PathBuf>,
     pub(super) runtime: Arc<SubqRuntime>,
     sessions: RwLock<HashMap<SessionId, Arc<Mutex<SessionRuntime>>>>,
 }
 
+impl fmt::Debug for McpState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpState")
+            .field("config", &self.config.redacted())
+            .field("cache_home", &self.cache_home)
+            .field("state_dir", &self.state_dir)
+            .finish_non_exhaustive()
+    }
+}
+
 impl McpState {
     /// Start logged out even if the environment already contains an API key.
+    /// Login and HTTP requests use this configuration until the server restarts.
     ///
     /// # Errors
     /// Reports invalid configuration, calibration or HTTP client setup.
     pub fn new(
-        app_home: AppHome,
+        _app_home: AppHome,
         cache_home: CacheHome,
         state_dir: Option<PathBuf>,
         config: &AppConfig,
@@ -46,7 +57,7 @@ impl McpState {
         let auth = Arc::new(AuthSessionStore::default());
         let runtime = Arc::new(SubqRuntime::from_config(config, &cache_home, auth)?);
         Ok(Self {
-            app_home,
+            config: config.clone(),
             cache_home,
             state_dir,
             runtime,

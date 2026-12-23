@@ -10,6 +10,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::io::Write;
 use std::net::IpAddr;
+use std::path::Path;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -104,6 +105,12 @@ impl AppConfig {
                     .count()
                     >= 3),
                 "broker_secret_ref must be an explicit op://Vault/Item/Field reference"
+            );
+        }
+        if let Some(path) = &v.credential.broker_executable {
+            ensure!(
+                Path::new(path).is_absolute(),
+                "broker_executable must be an absolute path"
             );
         }
         Ok(())
@@ -246,6 +253,26 @@ mod tests {
         assert!(error.to_string().contains("replace config.json"));
         assert!(AppConfig::path(&home).is_dir());
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn broker_executable_requires_an_absolute_path_before_writing() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome(dir.path().into());
+        let mut config = AppConfig::default();
+        config.values.credential.broker_executable = Some("teamy-broker.exe".into());
+        let error = config.save(&home).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "broker_executable must be an absolute path"
+        );
+        assert!(!AppConfig::path(&home).exists());
+
+        let path = dir.path().join("teamy-broker.exe");
+        config.values.credential.broker_executable = Some(path.display().to_string());
+        config.save(&home)?;
+        assert_eq!(AppConfig::load(&home)?, config);
         Ok(())
     }
 

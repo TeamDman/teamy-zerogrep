@@ -1,5 +1,7 @@
 use crate::index::FunctionUnit;
 use facet::Facet;
+use sha2::Digest;
+use sha2::Sha256;
 
 #[derive(Debug, Clone, Facet)]
 pub struct SweptFunction {
@@ -13,10 +15,15 @@ pub struct SweptFunction {
 
 impl SweptFunction {
     #[must_use]
-    pub fn key(&self) -> String {
+    pub fn key_for_rule(&self, rule: &str) -> String {
+        let digest = format!("{:x}", Sha256::digest(rule.trim()));
         format!(
-            "{}::{}@{}",
-            self.unit.file, self.unit.qualname, self.unit.start
+            "{}:{}::{}@{}-{}",
+            &digest[..16],
+            self.unit.file,
+            self.unit.qualname,
+            self.unit.start,
+            self.unit.end
         )
     }
 }

@@ -1,6 +1,5 @@
 use super::McpState;
 use crate::operations;
-use crate::operations::AuthStatusRequest;
 use crate::operations::SessionRequest;
 use crate::session::SessionStore;
 use facet_value::Value;
@@ -23,8 +22,7 @@ pub(super) async fn read(
     let text = match uri {
         "zerogrep://auth" => {
             let report =
-                operations::auth_status(AuthStatusRequest, &state.app_home, &state.runtime.auth, c)
-                    .await?;
+                operations::auth_status_with_config(&state.config, &state.runtime.auth, c).await?;
             facet_json::to_string(&report)?
         }
         "zerogrep://sessions" => {

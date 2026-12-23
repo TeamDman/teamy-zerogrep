@@ -1,3 +1,4 @@
+use super::AuthSessionStore;
 use super::CredentialError;
 use super::LeasedApiKey;
 use super::SubqApiKey;
@@ -5,9 +6,11 @@ use super::SubqCredentialProvider;
 use crate::config::AppConfig;
 use crate::config::CredentialProviderKind;
 use std::fmt;
+use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
+use std::time::Instant;
 use teamy_broker_sdk::AcquireRequest;
 use teamy_broker_sdk::Backend;
 use teamy_broker_sdk::Client;
@@ -46,8 +49,8 @@ impl TeamyBrokerCredentialProvider {
     /// Build a Windows `teamy-broker` credential provider from validated configuration.
     ///
     /// # Errors
-    /// Returns [`CredentialError::IncompleteBrokerConfig`] if `broker_account` or
-    /// `broker_secret_ref` is missing.
+    /// Returns [`CredentialError::IncompleteBrokerConfig`] if the account or secret
+    /// reference is missing or the executable path is relative.
     pub fn from_config(config: &AppConfig) -> Result<Self, CredentialError> {
         let credential = &config.values.credential;
         let account = credential.broker_account.clone().ok_or_else(|| {
@@ -60,18 +63,33 @@ impl TeamyBrokerCredentialProvider {
                 "set --broker-secret-ref (op://Vault/Item/Field) via `config credential set` before running auth login".into(),
             )
         })?;
+        let broker_executable = credential.broker_executable.as_ref().map(PathBuf::from);
+        if let Some(path) = &broker_executable {
+            Self::validate_executable(path)?;
+        }
         Ok(Self {
             account,
             secret_ref,
             destination: config.values.subq_base_url.clone(),
-            broker_executable: credential.broker_executable.as_ref().map(PathBuf::from),
+            broker_executable,
             endpoint_override: None,
             readiness_deadline: None,
         })
     }
 
+    fn validate_executable(path: &Path) -> Result<(), CredentialError> {
+        if !path.is_absolute() {
+            return Err(CredentialError::IncompleteBrokerConfig(
+                "--broker-executable must be an absolute path".into(),
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn with_test_endpoint(mut self, endpoint: String, readiness: Duration) -> Self {
+        // The SDK can still start an explicit executable on a custom endpoint.
+        self.broker_executable = None;
         self.endpoint_override = Some(endpoint);
         self.readiness_deadline = Some(readiness);
         self
@@ -85,6 +103,19 @@ impl TeamyBrokerCredentialProvider {
             requesting_app: BROKER_REQUESTING_APP.into(),
             destination: self.destination.clone(),
             backend: Backend::Memory,
+        }
+    }
+
+    fn lease(&self, key: SubqApiKey, expires: u64, lease_id: String) -> LeasedApiKey {
+        let now = Instant::now();
+        let remaining = expires.saturating_sub(AuthSessionStore::now_unix_ms());
+        LeasedApiKey {
+            key,
+            provider: CredentialProviderKind::TeamyBroker,
+            destination: Some(self.destination.clone()),
+            expires_at_unix_ms: Some(expires),
+            monotonic_deadline: Some(now + Duration::from_millis(remaining)),
+            lease_id: Some(lease_id),
         }
     }
 
@@ -119,11 +150,16 @@ impl SubqCredentialProvider for TeamyBrokerCredentialProvider {
             if cancellation.is_cancelled() {
                 return Err(CredentialError::Cancelled);
             }
-            let mut client = Client::new(self.broker_executable.clone())
-                .map_err(|error| Self::map_broker_error(&error))?;
-            if let Some(endpoint) = &self.endpoint_override {
-                client = client.with_endpoint(endpoint.clone());
+            let mut client = match (&self.endpoint_override, &self.broker_executable) {
+                (Some(endpoint), _) => Client::new(self.broker_executable.clone())
+                    .map(|client| client.with_endpoint(endpoint.clone())),
+                (None, Some(exe)) => {
+                    Self::validate_executable(exe)?;
+                    Client::new(Some(exe.clone()))
+                }
+                (None, None) => Client::autostart(),
             }
+            .map_err(|error| Self::map_broker_error(&error))?;
             if let Some(readiness) = self.readiness_deadline {
                 client = client.with_deadlines(readiness, Duration::from_secs(5));
             }
@@ -141,12 +177,7 @@ impl SubqCredentialProvider for TeamyBrokerCredentialProvider {
                 })
                 .map_err(|error| Self::map_broker_error(&error))??;
             let key = SubqApiKey::new(raw_key.as_str())?;
-            Ok(LeasedApiKey {
-                key,
-                provider: CredentialProviderKind::TeamyBroker,
-                expires_at_unix_ms: Some(secret.expires_unix_ms()),
-                lease_id: Some(secret.lease_id.clone()),
-            })
+            Ok(self.lease(key, secret.expires_unix_ms(), secret.lease_id))
         })
     }
 }
@@ -180,6 +211,51 @@ mod tests {
         assert!(!debug.contains("synthetic-account"));
         assert!(!debug.contains("SyntheticVault"));
         assert!(debug.contains("[redacted]"));
+    }
+
+    #[test]
+    fn request_and_lease_share_the_captured_destination() -> eyre::Result<()> {
+        let mut config = AppConfig::default();
+        config.values.subq_base_url = "https://original.example/v1".into();
+        config.values.credential.provider = CredentialProviderKind::TeamyBroker;
+        config.values.credential.broker_account = Some("synthetic-account".into());
+        config.values.credential.broker_secret_ref =
+            Some("op://SyntheticVault/SubQ/api-key".into());
+        let provider = TeamyBrokerCredentialProvider::from_config(&config)?;
+        config.values.subq_base_url = "https://changed.example/v1".into();
+
+        let request = provider.build_acquire_request();
+        assert_eq!(request.destination, "https://original.example/v1");
+        let lease = provider.lease(SubqApiKey::new("synthetic")?, 0, "test-lease".into());
+        assert_eq!(lease.destination, Some(request.destination));
+        assert!(matches!(
+            lease.check_destination(&config.values.subq_base_url),
+            Err(CredentialError::DestinationMismatch { .. })
+        ));
+        assert!(lease.monotonic_deadline.unwrap() <= Instant::now());
+        assert_eq!(lease.expires_at_unix_ms, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn from_config_requires_an_absolute_executable_override() -> eyre::Result<()> {
+        let mut config = AppConfig::default();
+        config.values.credential.provider = CredentialProviderKind::TeamyBroker;
+        config.values.credential.broker_account = Some("synthetic-account".into());
+        config.values.credential.broker_secret_ref =
+            Some("op://SyntheticVault/SubQ/api-key".into());
+        config.values.credential.broker_executable = Some("teamy-broker.exe".into());
+        assert!(matches!(
+            TeamyBrokerCredentialProvider::from_config(&config),
+            Err(CredentialError::IncompleteBrokerConfig(msg)) if msg.contains("absolute path")
+        ));
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("teamy-broker.exe");
+        config.values.credential.broker_executable = Some(path.display().to_string());
+        let provider = TeamyBrokerCredentialProvider::from_config(&config)?;
+        assert_eq!(provider.broker_executable.as_ref(), Some(&path));
+        Ok(())
     }
 
     #[test]
@@ -223,7 +299,7 @@ mod tests {
             .cancellable_scope(|scope| async move {
                 let err = provider.acquire(&scope).await.unwrap_err();
                 assert!(
-                    matches!(err, CredentialError::BrokerUnavailable(ref msg) if msg.contains("broker unavailable")),
+                    matches!(err, CredentialError::BrokerUnavailable(ref msg) if msg.contains("autostart not configured")),
                     "unexpected error: {err:?}"
                 );
                 Ok(())

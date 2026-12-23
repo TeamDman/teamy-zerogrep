@@ -21,7 +21,9 @@ pub fn provider_from_config(
     config: &AppConfig,
 ) -> Result<Box<dyn SubqCredentialProvider>, CredentialError> {
     match config.values.credential.provider {
-        CredentialProviderKind::Env => Ok(Box::new(EnvSubqCredentialProvider::default())),
+        CredentialProviderKind::Env => Ok(Box::new(
+            EnvSubqCredentialProvider::default().with_destination(&config.values.subq_base_url),
+        )),
         CredentialProviderKind::TeamyBroker => {
             #[cfg(windows)]
             {

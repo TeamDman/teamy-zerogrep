@@ -65,11 +65,14 @@ impl BigCallGate {
         let scope = cancellation.clone();
         let (ready, acquired) = oneshot::channel();
         let (release, released) = mpsc::channel();
-        let holder =
-            thread::Builder::new()
-                .name("subq-big-call".into())
-                .spawn(move || match gate.lock(&scope, &released) {
+        // The holder owns both locks so dropping a future never joins an OS
+        // thread on the async worker, even while waiting for the OS lock.
+        thread::Builder::new()
+            .name("subq-big-call".into())
+            .spawn(move || {
+                match gate.lock(&scope, &released) {
                     Err(error) => {
+                        // The acquiring future may have been dropped.
                         let _ = ready.send(Err(error));
                     }
                     Ok(handle) => {
@@ -86,10 +89,10 @@ impl BigCallGate {
                         }
                         drop(handle);
                     }
-                })?;
-        // Even if this future is dropped while the OS lock is pending, the
-        // holder sees the release signal at its next poll and is joined.
-        let guard = BigCallGuard::holding(permit, release, holder);
+                }
+                drop(permit);
+            })?;
+        let guard = BigCallGuard::holding(release);
         acquired.await.map_err(io::Error::other)??;
         cancellation.bail_if_cancelled()?;
         Ok(guard)

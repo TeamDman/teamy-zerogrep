@@ -6,7 +6,7 @@ use facet_value::value;
 
 #[derive(Debug)]
 pub(super) struct ToolDefinition {
-    name: &'static str,
+    pub name: &'static str,
     description: &'static str,
     pub required: &'static [&'static str],
     optional: &'static [&'static str],
@@ -116,7 +116,7 @@ const TOOLS: &[ToolDefinition] = &[
     ),
     ToolDefinition::local(
         "zerogrep_session_remove_root",
-        "Remove a root by alias. Use promote_to to save as a new session or repack to rebuild the prefix.",
+        "Remove a root by alias. Warm sessions append deletion deltas to preserve cache hits (prior content remains in the frozen prefix); set repack=true to rebuild and scrub removed content. Use promote_to to save as a new session.",
         &["session_id", "alias"],
         &["repack", "promote_to"],
     ),

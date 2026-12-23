@@ -74,6 +74,17 @@ fn check_tools(list: &Value) {
         assert!(!schema_obj.contains_key("oneOf"));
         assert!(!schema_obj.contains_key("not"));
         let properties = field(schema, "properties").as_object().unwrap();
+        if name == "zerogrep_session_create" {
+            let budget = &properties["max_tokens"];
+            assert_eq!(string(budget, "type"), "integer");
+            assert_eq!(field(budget, "minimum"), &value!(1));
+            assert_eq!(field(budget, "maximum"), &value!(3_350_000));
+        }
+        if name == "zerogrep_session_remove_root" {
+            let description = string(tool, "description");
+            assert!(description.contains("prior content remains in the frozen prefix"));
+            assert!(description.contains("repack=true"));
+        }
         if let Some(required) = schema.as_object().unwrap().get("required") {
             for key in required.as_array().unwrap() {
                 assert!(properties.contains_key(key.as_string().unwrap().as_str()));
@@ -120,7 +131,29 @@ async fn handshake_discovery_and_protocol_errors_keep_stdout_framed() -> eyre::R
     mcp.error(value!("bad"), -32600).await?;
     let id = mcp.request("tools/call", value!({})).await?;
     mcp.error(id, -32602).await?;
+    let id = mcp.begin("zerogrep_unknown", value!({})).await?;
+    mcp.error(id, -32602).await?;
     assert_eq!(mcp.rpc("ping", value!({})).await?, value!({}));
+    mcp.close().await
+}
+
+#[tokio::test]
+async fn null_tool_arguments_are_empty_and_bad_budgets_name_the_mcp_parameter() -> eyre::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let mock = loopback(temp.path()).await?;
+    let mut mcp = Pipe::start(temp.path(), &mock).await?;
+    for tool in ["zerogrep_login", "zerogrep_auth_status"] {
+        let report = mcp.call(tool, value!(null)).await?;
+        assert!(facet_json::from_str::<AuthStatusReport>(&report)?.logged_in);
+    }
+    let docs = root(temp.path(), "docs", "README.md", "# Docs\n")?;
+    for tokens in [0, 3_350_001] {
+        let args = value!({"session_id":"project","roots":[(docs.clone())],"max_tokens":(tokens)});
+        let message = mcp.failed("zerogrep_session_create", args).await?;
+        assert!(message.contains("max_tokens"), "{message}");
+        assert!(!message.contains("max_context_tokens"), "{message}");
+    }
     mcp.close().await
 }
 
@@ -128,6 +161,57 @@ async fn assert_locked(mcp: &mut Pipe<'_>, target: &Value) -> eyre::Result<()> {
     let message = mcp.failed("zerogrep_warm", target.clone()).await?;
     assert!(message.contains("zerogrep_login"), "{message}");
     Ok(())
+}
+
+#[tokio::test]
+async fn auth_and_http_keep_the_startup_configuration_until_restart() -> eyre::Result<()> {
+    use teamy_zerogrep::config::AppConfig;
+    use teamy_zerogrep::config::CredentialCacheMode;
+    use teamy_zerogrep::config::CredentialProviderKind;
+    use teamy_zerogrep::paths::AppHome;
+
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let mock = loopback(dir).await?;
+    let mut mcp = Pipe::start(dir, &mock).await?;
+    let home = AppHome(dir.join("home"));
+    let mut changed = AppConfig::load(&home)?;
+    changed.values.subq_base_url = format!("http://{}/v2", mock.local_addr()?);
+    // Missing account and reference guarantee a reload cannot prompt the real broker.
+    changed.values.credential.provider = CredentialProviderKind::TeamyBroker;
+    changed.values.credential.cache_mode = CredentialCacheMode::BrokerLease;
+    changed.save(&home)?;
+
+    for text in [
+        mcp.call("zerogrep_auth_status", value!({})).await?,
+        mcp.resource("zerogrep://auth").await?,
+    ] {
+        assert_eq!(
+            facet_json::from_str::<AuthStatusReport>(&text)?,
+            AuthStatusReport::default()
+        );
+    }
+    mcp.login().await?;
+    let docs = root(dir, "docs", "README.md", "# Docs\n")?;
+    let warm = mcp
+        .begin("zerogrep_warm", value!({"roots":[(docs)]}))
+        .await?;
+    // The mock requires the original /v1 path and the synthetic environment key.
+    mcp.http().await?.acknowledge().await?;
+    mcp.finish(warm).await?;
+    let logout = mcp.call("zerogrep_logout", value!({})).await?;
+    assert_eq!(
+        facet_json::from_str::<AuthStatusReport>(&logout)?,
+        AuthStatusReport::default()
+    );
+    mcp.close().await?;
+
+    let mut restarted = Pipe::start(dir, &mock).await?;
+    let status = restarted.call("zerogrep_auth_status", value!({})).await?;
+    let status: AuthStatusReport = facet_json::from_str(&status)?;
+    assert_eq!(status.provider, CredentialProviderKind::TeamyBroker);
+    assert_eq!(status.cache_mode, CredentialCacheMode::BrokerLease);
+    restarted.close().await
 }
 
 #[tokio::test]
@@ -462,6 +546,27 @@ async fn cancelled_request_releases_its_session_and_closes_the_http_call() -> ey
     let status = mcp.status("zerogrep_session_status", target).await?;
     assert_eq!(status.calls, 0);
     mcp.close().await
+}
+
+#[tokio::test]
+async fn stdin_eof_cancels_a_stalled_subq_request_and_exits_cleanly() -> eyre::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let mock = loopback(dir).await?;
+    let docs = root(dir, "docs", "core.rs", "fn lookup() {}\n")?;
+    let mut mcp = Pipe::start(dir, &mock).await?;
+    mcp.login().await?;
+    mcp.begin("zerogrep_warm", value!({"roots":[(docs)]}))
+        .await?;
+    let mut held = mcp.http().await?;
+    // No response or cancellation notification. Dropping stdin must stop the call.
+    timeout(Duration::from_secs(6), mcp.close()).await??;
+    match timeout(WAIT, held.socket.read(&mut [0])).await? {
+        Ok(0) => {}
+        Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+        other => panic!("expected dropped HTTP request, got {other:?}"),
+    }
+    Ok(())
 }
 
 #[tokio::test]
