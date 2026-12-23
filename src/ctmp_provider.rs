@@ -15,6 +15,8 @@ use crate::cli::cache::show::CacheShowReport;
 use crate::cli::calibrate::CalibrateArgs;
 use crate::cli::config::show::ConfigShowArgs;
 use crate::cli::config::validate::ConfigValidateArgs;
+use crate::cli::daemon::status::DaemonStatusArgs;
+use crate::cli::daemon::stop::DaemonStopArgs;
 use crate::cli::doctor::DoctorArgs;
 use crate::cli::home::show::HomeShowArgs;
 use crate::cli::home::show::HomeShowReport;
@@ -39,10 +41,14 @@ use crate::config::ConfigValidateReport;
 use crate::config::CredentialProviderKind;
 use crate::credentials::AuthSessionStore;
 use crate::credentials::AuthStatusReport;
+use crate::daemon::DaemonClient;
+use crate::daemon::DaemonStatusReport;
+use crate::daemon::DaemonStopReport;
 use crate::domain::NamedRoot;
 use crate::domain::ReasoningEffort;
 use crate::domain::RootAlias;
 use crate::domain::SessionId;
+use crate::domain::TokenBudget;
 use crate::operations::ArchaeologyRequest;
 use crate::operations::AskReport;
 use crate::operations::AskRequest;
@@ -149,7 +155,7 @@ use tokio::sync::mpsc::Sender;
 use tokio::task::spawn_blocking;
 
 const PROVIDER_ID: &str = "teamy-zerogrep";
-const SAVANT_CONTEXT_WINDOW_TOKENS: u64 = 4_000_000;
+const SAVANT_CONTEXT_WINDOW_TOKENS: u64 = TokenBudget::MAX as u64;
 const MAX_RECEIVE_FRAME_BYTES: u32 = 16 * 1024 * 1024;
 
 #[derive(Debug, Facet)]
@@ -365,6 +371,7 @@ fn registration() -> Result<Manifest> {
         (&["cache", "show"], CacheShowReport::SHAPE),
         (&["config", "show"], ConfigShowReport::SHAPE),
         (&["config", "validate"], ConfigValidateReport::SHAPE),
+        (&["daemon", "status"], DaemonStatusReport::SHAPE),
         (&["auth", "status"], AuthStatusReport::SHAPE),
         (&["session", "list"], SessionReport::SHAPE),
         (&["session", "status"], SessionReport::SHAPE),
@@ -386,6 +393,7 @@ fn registration() -> Result<Manifest> {
     let write_contracts: &[(&[&str], &'static Shape)] = &[
         (&["auth", "login"], AuthStatusReport::SHAPE),
         (&["auth", "logout"], AuthStatusReport::SHAPE),
+        (&["daemon", "stop"], DaemonStopReport::SHAPE),
         (&["session", "create"], SessionReport::SHAPE),
         (&["session", "root", "add"], SessionReport::SHAPE),
         (&["session", "root", "remove"], SessionReport::SHAPE),
@@ -668,6 +676,28 @@ async fn invoke_auth_command(
         _ => return Err(eyre!("unsupported auth operation for this CTMP provider")),
     };
     emit_value(events, &report).await
+}
+
+async fn invoke_daemon_command(
+    path: &[&str],
+    json: &str,
+    scope: &CancellationScope,
+    events: &Sender<CtmpStreamEvent>,
+) -> Result<()> {
+    let home = spawn_blocking(AppHome::resolve).await??;
+    match path {
+        ["daemon", "status"] => {
+            let _args: DaemonStatusArgs = facet_json::from_str(json)?;
+            let report = DaemonClient::status(&home, scope).await?;
+            emit_value(events, &report).await
+        }
+        ["daemon", "stop"] => {
+            let _args: DaemonStopArgs = facet_json::from_str(json)?;
+            let report = DaemonClient::stop(&home, scope).await?;
+            emit_value(events, &report).await
+        }
+        _ => Err(eyre!("unsupported daemon operation for this CTMP provider")),
+    }
 }
 
 async fn invoke_local_command(
@@ -963,6 +993,7 @@ async fn invoke(
     token
         .with_async_scope(async |scope| match sub {
             ["auth", ..] => invoke_auth_command(sub, json, &auth, &scope, &events).await,
+            ["daemon", ..] => invoke_daemon_command(sub, json, &scope, &events).await,
             ["session", ..] => invoke_session_command(sub, json, &scope, &events).await,
             ["brief" | "verify" | "blast" | "invariants" | "archaeology" | "ask"] => {
                 invoke_brief_command(sub, json, &auth, &scope, &events).await
@@ -1085,6 +1116,7 @@ mod tests {
             "cache show",
             "config show",
             "config validate",
+            "daemon status",
             "auth status",
             "session list",
             "session status",
@@ -1118,6 +1150,7 @@ mod tests {
         for write_path in [
             "auth login",
             "auth logout",
+            "daemon stop",
             "session create",
             "session root add",
             "session root remove",
@@ -1176,7 +1209,10 @@ mod tests {
         assert_eq!(list.models.len(), 2);
         assert_eq!(list.models[0].id, SAVANT_MODEL);
         assert!(list.models[0].supports_tools);
-        assert_eq!(list.models[0].context_window_tokens, Some(4_000_000));
+        assert_eq!(
+            list.models[0].context_window_tokens,
+            Some(SAVANT_CONTEXT_WINDOW_TOKENS)
+        );
         assert_eq!(list.models[1].id, SNAP_MODEL);
         assert_eq!(
             list.models[1].context_window_tokens,

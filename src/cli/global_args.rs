@@ -41,4 +41,8 @@ pub struct GlobalArgs {
     #[facet(args::named)]
     #[arbitrary(default)]
     pub output_format: Option<OutputFormat>,
+
+    /// Execute directly in this process without routing through a running local daemon.
+    #[facet(args::named, args::alias = "no-daemon", default)]
+    pub direct: bool,
 }

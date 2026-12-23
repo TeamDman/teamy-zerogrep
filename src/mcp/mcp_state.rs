@@ -2,6 +2,12 @@ use super::SessionRuntime;
 use super::ToolArguments;
 use crate::config::AppConfig;
 use crate::credentials::AuthSessionStore;
+use crate::credentials::AuthStatusReport;
+use crate::daemon::DaemonAuthPolicy;
+use crate::daemon::DaemonClient;
+use crate::daemon::DaemonOperation;
+use crate::daemon::DaemonReply;
+use crate::daemon::DaemonRoutingMode;
 use crate::domain::NamedRoot;
 use crate::domain::RootRole;
 use crate::domain::RootSet;
@@ -26,8 +32,10 @@ use tokio::task::spawn_blocking;
 
 pub struct McpState {
     pub(super) config: AppConfig,
+    pub(super) app_home: AppHome,
     pub(super) cache_home: CacheHome,
     pub(super) state_dir: Option<PathBuf>,
+    pub(super) daemon_routing: DaemonRoutingMode,
     pub(super) runtime: Arc<SubqRuntime>,
     sessions: RwLock<HashMap<SessionId, Arc<Mutex<SessionRuntime>>>>,
 }
@@ -36,8 +44,10 @@ impl fmt::Debug for McpState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("McpState")
             .field("config", &self.config.redacted())
+            .field("app_home", &self.app_home)
             .field("cache_home", &self.cache_home)
             .field("state_dir", &self.state_dir)
+            .field("daemon_routing", &self.daemon_routing)
             .finish_non_exhaustive()
     }
 }
@@ -49,7 +59,7 @@ impl McpState {
     /// # Errors
     /// Reports invalid configuration, calibration or HTTP client setup.
     pub fn new(
-        _app_home: AppHome,
+        app_home: AppHome,
         cache_home: CacheHome,
         state_dir: Option<PathBuf>,
         config: &AppConfig,
@@ -58,11 +68,84 @@ impl McpState {
         let runtime = Arc::new(SubqRuntime::from_config(config, &cache_home, auth)?);
         Ok(Self {
             config: config.clone(),
+            app_home,
             cache_home,
             state_dir,
+            daemon_routing: DaemonRoutingMode::Auto,
             runtime,
             sessions: RwLock::default(),
         })
+    }
+
+    /// Control whether this MCP server forwards operations to a live local daemon in `AppHome`.
+    #[must_use]
+    pub fn with_daemon_routing(mut self, routing: DaemonRoutingMode) -> Self {
+        self.daemon_routing = routing;
+        self
+    }
+
+    pub(super) async fn try_daemon(&self) -> eyre::Result<Option<DaemonClient>> {
+        if self.daemon_routing == DaemonRoutingMode::Direct {
+            return Ok(None);
+        }
+        DaemonClient::try_connect(&self.app_home, &self.cache_home).await
+    }
+
+    pub(super) async fn auth_status(
+        &self,
+        c: &CancellationScope,
+    ) -> eyre::Result<AuthStatusReport> {
+        if let Some(client) = self.try_daemon().await? {
+            let DaemonReply::Auth(report) = client
+                .call(
+                    DaemonOperation::AuthStatus,
+                    DaemonAuthPolicy::ExistingOnly,
+                    c,
+                )
+                .await?
+            else {
+                eyre::bail!("unexpected daemon reply for auth status");
+            };
+            return Ok(report);
+        }
+        operations::auth_status_with_config(&self.config, &self.runtime.auth, c).await
+    }
+
+    pub(super) async fn auth_login(&self, c: &CancellationScope) -> eyre::Result<AuthStatusReport> {
+        if let Some(client) = self.try_daemon().await? {
+            let DaemonReply::Auth(report) = client
+                .call(
+                    DaemonOperation::AuthLogin,
+                    DaemonAuthPolicy::ExistingOnly,
+                    c,
+                )
+                .await?
+            else {
+                eyre::bail!("unexpected daemon reply for auth login");
+            };
+            return Ok(report);
+        }
+        operations::auth_login_with_config(&self.config, &self.runtime.auth, c).await
+    }
+
+    pub(super) async fn auth_logout(
+        &self,
+        c: &CancellationScope,
+    ) -> eyre::Result<AuthStatusReport> {
+        if let Some(client) = self.try_daemon().await? {
+            let DaemonReply::Auth(report) = client
+                .call(
+                    DaemonOperation::AuthLogout,
+                    DaemonAuthPolicy::ExistingOnly,
+                    c,
+                )
+                .await?
+            else {
+                eyre::bail!("unexpected daemon reply for auth logout");
+            };
+            return Ok(report);
+        }
+        operations::auth_logout_with_config(&self.config, &self.runtime.auth, c).await
     }
 
     async fn session_handle(&self, id: &SessionId) -> Arc<Mutex<SessionRuntime>> {
@@ -163,14 +246,31 @@ impl McpState {
         for id in ids {
             guards.push(self.lock_session(id, c).await?);
         }
-        let cache = self.cache_home.clone();
-        let state_dir = self.state_dir.clone();
-        let scope = c.clone();
-        let report = spawn_blocking(move || {
-            let store = SessionStore::new(&cache, state_dir.as_deref())?;
-            operations::run_session(request, &store, &scope)
-        })
-        .await??;
+        let report = if let Some(client) = self.try_daemon().await? {
+            let DaemonReply::Session(report) = client
+                .call(
+                    DaemonOperation::Session {
+                        request,
+                        state_dir: self.state_dir.clone(),
+                    },
+                    DaemonAuthPolicy::ExistingOnly,
+                    c,
+                )
+                .await?
+            else {
+                eyre::bail!("unexpected daemon reply for session operation");
+            };
+            report
+        } else {
+            let cache = self.cache_home.clone();
+            let state_dir = self.state_dir.clone();
+            let scope = c.clone();
+            spawn_blocking(move || {
+                let store = SessionStore::new(&cache, state_dir.as_deref())?;
+                operations::run_session(request, &store, &scope)
+            })
+            .await??
+        };
         if let Some(id) = &report.deleted {
             self.sessions.write().await.remove(id);
         }

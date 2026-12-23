@@ -1,6 +1,10 @@
 use crate::cli::analysis_args::AnalysisArgs;
 use crate::cli::auth_helper;
 use crate::cli::output::CliOutput;
+use crate::daemon::DaemonAuthPolicy;
+use crate::daemon::DaemonOperation;
+use crate::daemon::DaemonReply;
+use crate::daemon::DaemonRoutingMode;
 use crate::domain::ReasoningEffort;
 use crate::operations::BlastRequest;
 use crate::operations::blast;
@@ -28,7 +32,11 @@ pub struct BlastArgs {
 }
 
 impl BlastArgs {
-    pub(crate) async fn invoke(self, c: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub(crate) async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        c: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
         let (target, state_dir) = self.target.resolve().await?;
         let request = BlastRequest {
             target,
@@ -37,6 +45,19 @@ impl BlastArgs {
 
             effort: self.effort.unwrap_or(ReasoningEffort::High),
         };
+        if let Some(client) = auth_helper::try_daemon(routing, c).await? {
+            let DaemonReply::Brief(report) = client
+                .call(
+                    DaemonOperation::Blast(request),
+                    DaemonAuthPolicy::for_cli(self.login),
+                    c,
+                )
+                .await?
+            else {
+                eyre::bail!("unexpected daemon reply for blast");
+            };
+            return Ok(CliOutput::facet(*report));
+        }
         let runtime = auth_helper::runtime(self.login, c).await?;
         Ok(CliOutput::facet(blast(request, &runtime, c).await?))
     }

@@ -1,14 +1,15 @@
+use crate::cli::auth_helper;
 use crate::cli::output::CliOutput;
 use crate::cli::roots;
+use crate::daemon::DaemonRoutingMode;
 use crate::domain::SessionId;
 use crate::operations::SessionRequest;
-use crate::operations::run_session;
-use crate::paths::CacheHome;
-use crate::session::SessionStore;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
+use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
+use tokio::task::spawn_blocking;
 
 /// Create a frozen snapshot.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
@@ -35,20 +36,25 @@ pub struct SessionCreateArgs {
 }
 
 impl SessionCreateArgs {
-    pub(crate) fn invoke(self, c: &CancellationScope) -> eyre::Result<CliOutput> {
-        let request = SessionRequest::Create(
-            SessionId::new(self.id)?,
+    pub(crate) async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        c: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
+        let id = SessionId::new(self.id)?;
+        let config = spawn_blocking(move || {
             roots::config(
                 self.root,
                 self.dep_root,
                 self.max_tokens,
                 self.no_git_history,
-            )?,
-        );
-        let store = SessionStore::new(
-            &CacheHome::resolve()?,
-            self.state_dir.as_deref().map(std::path::Path::new),
-        )?;
-        Ok(CliOutput::facet(run_session(request, &store, c)?))
+            )
+        })
+        .await??;
+        let request = SessionRequest::Create(id, config);
+        let report =
+            auth_helper::run_session_routed(request, self.state_dir.map(PathBuf::from), routing, c)
+                .await?;
+        Ok(CliOutput::facet(report))
     }
 }

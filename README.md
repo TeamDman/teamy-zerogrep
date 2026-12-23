@@ -31,6 +31,18 @@ cargo run -- home show
 cargo run -- --output-format json cache show
 ```
 
+### Local resident daemon
+
+Run a per-user resident daemon to share one in-memory SubQ credential (including Teamy Broker leases), TPM pacer, and warm Repo-RAM session runtime across one-shot CLI calls, `mcp serve`, Dot/Codex, and Pi workers:
+
+```powershell
+teamy-zerogrep daemon serve --login
+teamy-zerogrep daemon status
+teamy-zerogrep daemon stop
+```
+
+While the daemon is running, CLI auth, session, and query commands (and `mcp serve`) transparently route through its authenticated loopback IPC endpoint discovered via a private owner-only `daemon.json` file in `AppHome`. When no daemon is running—or when `--direct` (alias `--no-daemon`) is passed—commands fall back seamlessly to direct execution. Stale discovery records from crashed daemons are cleaned automatically via the OS-enforced `daemon.lock`.
+
 ### Warm a session or calibrate token estimates
 
 Both commands send repository content to the configured SubQ endpoint and can incur charges. The default environment provider reads a nonempty `SUBQ_API_KEY`. With Teamy Broker, pass `--login` on each invocation that needs credentials. A separate `auth login` process cannot authenticate a later command.

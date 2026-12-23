@@ -2,7 +2,7 @@ use crate::domain::RootSet;
 use crate::domain::SessionId;
 use crate::domain::SnapshotSha256;
 
-#[derive(Debug, facet::Facet)]
+#[derive(Debug, Clone, facet::Facet)]
 pub struct SessionStatus {
     pub session_id: SessionId,
     pub roots: RootSet,

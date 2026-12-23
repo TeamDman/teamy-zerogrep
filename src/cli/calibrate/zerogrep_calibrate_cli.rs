@@ -1,6 +1,11 @@
 use crate::cli::auth_helper;
 use crate::cli::output::CliOutput;
 use crate::cli::roots;
+use crate::daemon::DaemonAuthPolicy;
+use crate::daemon::DaemonOperation;
+use crate::daemon::DaemonReply;
+use crate::daemon::DaemonRoutingMode;
+use crate::daemon::resolve_client_state_dir;
 use crate::operations::CalibrateRequest;
 use crate::operations::calibrate;
 use arbitrary::Arbitrary;
@@ -8,6 +13,7 @@ use facet::Facet;
 use figue as args;
 use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
+use tokio::task::spawn_blocking;
 
 /// Send two repository samples to Savant to calibrate local token estimates.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
@@ -34,12 +40,32 @@ pub struct CalibrateArgs {
 }
 
 impl CalibrateArgs {
-    pub(crate) async fn invoke(self, c: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub(crate) async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        c: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
+        let target =
+            spawn_blocking(move || roots::target(self.session, self.root, self.dep_root)).await??;
+        let state_dir = resolve_client_state_dir(self.state_dir)?;
         let request = CalibrateRequest {
-            target: roots::target(self.session, self.root, self.dep_root)?,
-            state_dir: self.state_dir,
+            target,
+            state_dir,
             persist: self.persist,
         };
+        if let Some(client) = auth_helper::try_daemon(routing, c).await? {
+            let DaemonReply::Calibrate(report) = client
+                .call(
+                    DaemonOperation::Calibrate(request),
+                    DaemonAuthPolicy::for_cli(self.login),
+                    c,
+                )
+                .await?
+            else {
+                eyre::bail!("unexpected daemon reply for calibrate");
+            };
+            return Ok(CliOutput::facet(report));
+        }
         let runtime = auth_helper::runtime(self.login, c).await?;
         Ok(CliOutput::facet(calibrate(request, &runtime, c).await?))
     }

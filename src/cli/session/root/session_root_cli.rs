@@ -1,4 +1,5 @@
 use crate::cli::output::CliOutput;
+use crate::daemon::DaemonRoutingMode;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
@@ -19,10 +20,14 @@ pub enum SessionRootCommand {
 }
 
 impl SessionRootArgs {
-    pub(crate) fn invoke(self, c: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub(crate) async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        c: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
         match self.command {
-            SessionRootCommand::Add(a) => a.invoke(c),
-            SessionRootCommand::Remove(a) => a.invoke(c),
+            SessionRootCommand::Add(a) => a.invoke(routing, c).await,
+            SessionRootCommand::Remove(a) => a.invoke(routing, c).await,
         }
     }
 }

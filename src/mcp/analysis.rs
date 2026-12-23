@@ -1,6 +1,9 @@
 use super::McpState;
 use super::SessionRuntime;
 use super::ToolArguments;
+use crate::daemon::DaemonAuthPolicy;
+use crate::daemon::DaemonOperation;
+use crate::daemon::DaemonReply;
 use crate::domain::ReasoningEffort;
 use crate::domain::SessionTarget;
 use crate::operations;
@@ -59,6 +62,114 @@ fn verify_request(
     }
 }
 
+fn build_operation(
+    name: &str,
+    target: SessionTarget,
+    state_dir: Option<PathBuf>,
+    effort: ReasoningEffort,
+    args: &ToolArguments<'_>,
+    session: &SessionRuntime,
+) -> eyre::Result<DaemonOperation> {
+    let text = |key| args.string(key).unwrap_or_default().to_owned();
+    Ok(match name {
+        "zerogrep_warm" => DaemonOperation::Warm(WarmRequest {
+            target,
+            state_dir,
+            effort,
+        }),
+        "zerogrep_smart_query" => DaemonOperation::Ask(AskRequest {
+            target,
+            state_dir,
+            task: text("task"),
+            effort,
+        }),
+        "zerogrep_locate" => DaemonOperation::Locate(LocateRequest {
+            target,
+            state_dir,
+            task: text("task"),
+            effort,
+            deep: args.boolean("deep").unwrap_or(true),
+            precise: args.boolean("precise").unwrap_or(false),
+            hydrate: args.boolean("hydrate").unwrap_or(false),
+            max_files: args.integer("max_files").map(usize::try_from).transpose()?,
+        }),
+        "zerogrep_sweep" => DaemonOperation::Sweep(SweepRequest {
+            target,
+            state_dir,
+            effort,
+            rule: text("rule"),
+            under: args.string("under").map(str::to_owned),
+            confirm: args.boolean("confirm").unwrap_or(false),
+        }),
+        "zerogrep_surgical_brief" => DaemonOperation::Brief(BriefRequest {
+            target,
+            state_dir,
+            task: text("task"),
+            effort,
+        }),
+        "zerogrep_verify_change" => {
+            DaemonOperation::Verify(verify_request(target, state_dir, effort, args, session))
+        }
+        "zerogrep_blast_radius" => DaemonOperation::Blast(BlastRequest {
+            target,
+            state_dir,
+            effort,
+            diff_or_plan: text("diff_or_plan"),
+        }),
+        "zerogrep_check_invariants" => DaemonOperation::Invariants(InvariantsRequest {
+            target,
+            state_dir,
+            effort,
+            diff_or_plan: text("diff_or_plan"),
+        }),
+        "zerogrep_git_archaeology" => DaemonOperation::Archaeology(ArchaeologyRequest {
+            target,
+            state_dir,
+            effort,
+            question: text("symbol_or_question"),
+        }),
+        _ => return Err(eyre::eyre!("unknown analysis tool")),
+    })
+}
+
+async fn execute_local(
+    state: &McpState,
+    operation: DaemonOperation,
+    cancellation: &CancellationScope,
+) -> eyre::Result<DaemonReply> {
+    let runtime = &state.runtime;
+    Ok(match operation {
+        DaemonOperation::Warm(request) => {
+            DaemonReply::Warm(operations::warm(request, runtime, cancellation).await?)
+        }
+        DaemonOperation::Ask(request) => DaemonReply::Ask(Box::new(
+            operations::ask(request, runtime, cancellation).await?,
+        )),
+        DaemonOperation::Locate(request) => {
+            DaemonReply::Locate(operations::locate(request, runtime, cancellation).await?)
+        }
+        DaemonOperation::Sweep(request) => {
+            DaemonReply::Sweep(operations::sweep(request, runtime, cancellation).await?)
+        }
+        DaemonOperation::Brief(request) => DaemonReply::Brief(Box::new(
+            operations::surgical_brief(request, runtime, cancellation).await?,
+        )),
+        DaemonOperation::Verify(request) => DaemonReply::Brief(Box::new(
+            operations::verify_change(request, runtime, cancellation).await?,
+        )),
+        DaemonOperation::Blast(request) => DaemonReply::Brief(Box::new(
+            operations::blast_radius(request, runtime, cancellation).await?,
+        )),
+        DaemonOperation::Invariants(request) => DaemonReply::Brief(Box::new(
+            operations::check_invariants(request, runtime, cancellation).await?,
+        )),
+        DaemonOperation::Archaeology(request) => DaemonReply::Brief(Box::new(
+            operations::git_archaeology(request, runtime, cancellation).await?,
+        )),
+        _ => return Err(eyre::eyre!("unknown analysis tool")),
+    })
+}
+
 // Each operation checks the shared login before accessing SubQ. In particular, ask
 // can answer a local search without a login, and checks it on a miss.
 pub(super) async fn analyze(
@@ -69,99 +180,23 @@ pub(super) async fn analyze(
     args: &ToolArguments<'_>,
     cancellation: &CancellationScope,
 ) -> eyre::Result<String> {
-    let runtime = &state.runtime;
-    let state_dir = state.state_dir.clone();
     let effort = effort(name, args.string("effort"))?;
-    let text = |key| args.string(key).unwrap_or_default().to_owned();
-    let report = match name {
-        "zerogrep_warm" => {
-            let request = WarmRequest {
-                target,
-                state_dir,
-                effort,
-            };
-            let result = operations::warm(request, runtime, cancellation).await?;
-            return Ok(render_warm(&result));
-        }
-        "zerogrep_smart_query" => {
-            let request = AskRequest {
-                target,
-                state_dir,
-                task: text("task"),
-                effort,
-            };
-            let result = operations::ask(request, runtime, cancellation).await?;
-            return Ok(render_query(&result, session));
-        }
-        "zerogrep_locate" => {
-            let request = LocateRequest {
-                target,
-                state_dir,
-                task: text("task"),
-                effort,
-                deep: args.boolean("deep").unwrap_or(true),
-                precise: args.boolean("precise").unwrap_or(false),
-                hydrate: args.boolean("hydrate").unwrap_or(false),
-                max_files: args.integer("max_files").map(usize::try_from).transpose()?,
-            };
-            let result = operations::locate(request, runtime, cancellation).await?;
-            return Ok(render_locate(&result));
-        }
-        "zerogrep_sweep" => {
-            let request = SweepRequest {
-                target,
-                state_dir,
-                effort,
-                rule: text("rule"),
-                under: args.string("under").map(str::to_owned),
-                confirm: args.boolean("confirm").unwrap_or(false),
-            };
-            let result = operations::sweep(request, runtime, cancellation).await?;
-            return Ok(render_sweep(&result, session));
-        }
-        "zerogrep_surgical_brief" => {
-            let request = BriefRequest {
-                target,
-                state_dir,
-                task: text("task"),
-                effort,
-            };
-            operations::surgical_brief(request, runtime, cancellation).await?
-        }
-        "zerogrep_verify_change" => {
-            let request = verify_request(target, state_dir, effort, args, session);
-            operations::verify_change(request, runtime, cancellation).await?
-        }
-        "zerogrep_blast_radius" => {
-            let request = BlastRequest {
-                target,
-                state_dir,
-                effort,
-                diff_or_plan: text("diff_or_plan"),
-            };
-            operations::blast_radius(request, runtime, cancellation).await?
-        }
-        "zerogrep_check_invariants" => {
-            let request = InvariantsRequest {
-                target,
-                state_dir,
-                effort,
-                diff_or_plan: text("diff_or_plan"),
-            };
-            operations::check_invariants(request, runtime, cancellation).await?
-        }
-        "zerogrep_git_archaeology" => {
-            let request = ArchaeologyRequest {
-                target,
-                state_dir,
-                effort,
-                question: text("symbol_or_question"),
-            };
-            operations::git_archaeology(request, runtime, cancellation).await?
-        }
-        _ => return Err(eyre::eyre!("unknown analysis tool")),
+    let operation = build_operation(name, target, state.state_dir.clone(), effort, args, session)?;
+    let reply = if let Some(client) = state.try_daemon().await? {
+        client
+            .call(operation, DaemonAuthPolicy::ExistingOnly, cancellation)
+            .await?
+    } else {
+        execute_local(state, operation, cancellation).await?
     };
-    Ok(render_brief(&report, session))
+    match reply {
+        DaemonReply::Warm(result) => Ok(render_warm(&result)),
+        DaemonReply::Ask(result) => Ok(render_query(&result, session)),
+        DaemonReply::Locate(result) => Ok(render_locate(&result)),
+        DaemonReply::Sweep(result) => Ok(render_sweep(&result, session)),
+        DaemonReply::Brief(report) => Ok(render_brief(&report, session)),
+        _ => Err(eyre::eyre!("unexpected daemon reply for {name}")),
+    }
 }
 
 fn render_query(report: &AskReport, session: &mut SessionRuntime) -> String {

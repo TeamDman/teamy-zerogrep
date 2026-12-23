@@ -1,15 +1,16 @@
+use crate::cli::auth_helper;
 use crate::cli::output::CliOutput;
+use crate::daemon::DaemonRoutingMode;
 use crate::domain::NamedRoot;
 use crate::domain::RootRole;
 use crate::domain::SessionId;
 use crate::operations::SessionRequest;
-use crate::operations::run_session;
-use crate::paths::CacheHome;
-use crate::session::SessionStore;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
+use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
+use tokio::task::spawn_blocking;
 
 /// Add a peer or dependency.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
@@ -36,17 +37,20 @@ pub struct SessionRootAddArgs {
 }
 
 impl SessionRootAddArgs {
-    pub(crate) fn invoke(self, c: &CancellationScope) -> eyre::Result<CliOutput> {
-        let request = SessionRequest::Add(
-            SessionId::new(self.id)?,
-            NamedRoot::parse_cli_spec(&self.root, self.role.unwrap_or_default())?,
-            self.repack,
-            self.promote_to.map(SessionId::new).transpose()?,
-        );
-        let store = SessionStore::new(
-            &CacheHome::resolve()?,
-            self.state_dir.as_deref().map(std::path::Path::new),
-        )?;
-        Ok(CliOutput::facet(run_session(request, &store, c)?))
+    pub(crate) async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        c: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
+        let id = SessionId::new(self.id)?;
+        let promote_to = self.promote_to.map(SessionId::new).transpose()?;
+        let role = self.role.unwrap_or_default();
+        let spec = self.root;
+        let named = spawn_blocking(move || NamedRoot::parse_cli_spec(&spec, role)).await??;
+        let request = SessionRequest::Add(id, named, self.repack, promote_to);
+        let report =
+            auth_helper::run_session_routed(request, self.state_dir.map(PathBuf::from), routing, c)
+                .await?;
+        Ok(CliOutput::facet(report))
     }
 }

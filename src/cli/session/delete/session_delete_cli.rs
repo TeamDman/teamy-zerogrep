@@ -1,12 +1,12 @@
+use crate::cli::auth_helper;
 use crate::cli::output::CliOutput;
+use crate::daemon::DaemonRoutingMode;
 use crate::domain::SessionId;
 use crate::operations::SessionRequest;
-use crate::operations::run_session;
-use crate::paths::CacheHome;
-use crate::session::SessionStore;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
+use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
 
 /// Delete a stored session.
@@ -22,12 +22,15 @@ pub struct SessionDeleteArgs {
 }
 
 impl SessionDeleteArgs {
-    pub(crate) fn invoke(self, c: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub(crate) async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        c: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
         let request = SessionRequest::Delete(SessionId::new(self.id)?);
-        let store = SessionStore::new(
-            &CacheHome::resolve()?,
-            self.state_dir.as_deref().map(std::path::Path::new),
-        )?;
-        Ok(CliOutput::facet(run_session(request, &store, c)?))
+        let report =
+            auth_helper::run_session_routed(request, self.state_dir.map(PathBuf::from), routing, c)
+                .await?;
+        Ok(CliOutput::facet(report))
     }
 }

@@ -3,13 +3,11 @@ use super::ToolArguments;
 use super::analysis;
 use super::tool_registry::ToolDefinition;
 use crate::build_version_info::BuildVersionInfo;
-use crate::credentials::AuthSessionStore;
 use crate::domain::NamedRoot;
 use crate::domain::RootAlias;
 use crate::domain::RootRole;
 use crate::domain::SessionId;
 use crate::domain::TokenBudget;
-use crate::operations;
 use crate::operations::SessionRequest;
 use crate::packer::PackConfig;
 use crate::verify::Adjudicator;
@@ -45,11 +43,7 @@ async fn dispatch(
         let (id, target) = McpState::resolve_target(&args).await?;
         // After logout, reject remote work even if an earlier request still holds
         // this session. Operations check again when they actually use the credential.
-        let auth = state
-            .runtime
-            .auth
-            .status(AuthSessionStore::now_unix_ms())
-            .await;
+        let auth = state.auth_status(c).await?;
         if !auth.logged_in {
             let local = name == "zerogrep_smart_query"
                 && Adjudicator::local_route(args.string("task").unwrap_or_default(), true)
@@ -63,16 +57,13 @@ async fn dispatch(
         let mut session = state.lock_session(&id, c).await?;
         return analysis::analyze(state, &mut session, target, name, &args, c).await;
     }
-    let auth = &state.runtime.auth;
     if name == "zerogrep_version" {
         return Ok(facet_json::to_string(&BuildVersionInfo::current())?);
     }
     let status = match name {
-        "zerogrep_login" => operations::auth_login_with_config(&state.config, auth, c).await?,
-        "zerogrep_logout" => operations::auth_logout_with_config(&state.config, auth, c).await?,
-        "zerogrep_auth_status" => {
-            operations::auth_status_with_config(&state.config, auth, c).await?
-        }
+        "zerogrep_login" => state.auth_login(c).await?,
+        "zerogrep_logout" => state.auth_logout(c).await?,
+        "zerogrep_auth_status" => state.auth_status(c).await?,
         _ => {
             let request = session_request(name, &args).await?;
             return Ok(facet_json::to_string(

@@ -1,4 +1,5 @@
 use crate::cli::roots;
+use crate::daemon::resolve_client_state_dir;
 use crate::domain::SessionTarget;
 use arbitrary::Arbitrary;
 use facet::Facet;
@@ -28,7 +29,7 @@ impl AnalysisArgs {
         spawn_blocking(move || {
             Ok((
                 roots::target(self.session, self.root, self.dep_root)?,
-                self.state_dir,
+                resolve_client_state_dir(self.state_dir)?,
             ))
         })
         .await?

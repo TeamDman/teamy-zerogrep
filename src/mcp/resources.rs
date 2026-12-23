@@ -24,8 +24,7 @@ pub(super) async fn read(
     let text = match uri {
         "zerogrep://version" => facet_json::to_string(&BuildVersionInfo::current())?,
         "zerogrep://auth" => {
-            let report =
-                operations::auth_status_with_config(&state.config, &state.runtime.auth, c).await?;
+            let report = state.auth_status(c).await?;
             facet_json::to_string(&report)?
         }
         "zerogrep://sessions" => {

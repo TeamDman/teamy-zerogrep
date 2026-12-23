@@ -8,6 +8,7 @@ pub mod brief;
 pub mod cache;
 pub mod calibrate;
 pub mod config;
+pub mod daemon;
 pub mod doctor;
 pub mod facet_shape;
 pub mod global_args;
@@ -25,9 +26,12 @@ pub mod verify;
 pub mod warm;
 
 use crate::cli::cache::CacheArgs;
+use crate::cli::daemon::DaemonArgs;
+use crate::cli::daemon::DaemonCommand;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::home::HomeArgs;
 use crate::cli::output::CliOutput;
+use crate::daemon::DaemonRoutingMode;
 use crate::paths::AppHome;
 use arbitrary::Arbitrary;
 use eyre::Context;
@@ -63,6 +67,16 @@ impl Cli {
         matches!(self.command, Command::Mcp(_))
     }
 
+    pub(crate) fn serves_long_lived(&self) -> bool {
+        self.serves_mcp()
+            || matches!(
+                self.command,
+                Command::Daemon(DaemonArgs {
+                    command: DaemonCommand::Serve(_)
+                })
+            )
+    }
+
     /// # Errors
     ///
     /// This function will return an error if the tokio runtime cannot be built or if the command fails.
@@ -71,13 +85,20 @@ impl Cli {
             .enable_all()
             .build()
             .wrap_err("Failed to build tokio runtime")?;
-        let serving = self.serves_mcp();
-        let invoke = |cancellation| async move { self.command.invoke(&cancellation).await };
+        let serving_mcp = self.serves_mcp();
+        let serving = self.serves_long_lived();
+        let routing = if self.global_args.direct {
+            DaemonRoutingMode::Direct
+        } else {
+            DaemonRoutingMode::Auto
+        };
+        let invoke =
+            |cancellation| async move { self.command.invoke(routing, &cancellation).await };
         if serving {
-            // Let the server finish writing frames and join its requests on shutdown.
+            // Let the server finish writing frames/cleanup and join its requests on shutdown.
             let result = runtime.block_on(cancellation.with_async_scope(invoke));
-            // Tokio's blocking stdin read can outlive a cancelled serve future indefinitely.
-            if cancellation.is_cancelled() || result.is_err() {
+            // Tokio's blocking stdin read can outlive a cancelled MCP serve future indefinitely.
+            if serving_mcp && (cancellation.is_cancelled() || result.is_err()) {
                 runtime.shutdown_background();
             }
             result
@@ -121,9 +142,11 @@ pub enum Command {
     Session(session::SessionArgs),
     /// Serve the Model Context Protocol.
     Mcp(mcp::McpArgs),
+    /// Manage the local resident daemon holding credentials and warm sessions.
+    Daemon(daemon::DaemonArgs),
     /// Configure SubQ offline.
     Config(config::ConfigArgs),
-    /// Manage process-local credentials.
+    /// Manage process-local or daemon-held credentials.
     Auth(auth::AuthArgs),
     /// Cache-related commands.
     Cache(CacheArgs),
@@ -135,25 +158,33 @@ impl Command {
     /// # Errors
     ///
     /// This function will return an error if the subcommand fails.
-    pub async fn invoke(self, cancellation: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        cancellation: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
         match self {
-            Self::Locate(a) => a.invoke(cancellation).await,
-            Self::Sweep(a) => a.invoke(cancellation).await,
-            Self::Brief(a) => a.invoke(cancellation).await,
-            Self::Verify(a) => a.invoke(cancellation).await,
-            Self::Blast(a) => a.invoke(cancellation).await,
-            Self::Invariants(a) => a.invoke(cancellation).await,
-            Self::Archaeology(a) => a.invoke(cancellation).await,
-            Self::Route(a) => a.invoke(cancellation).await,
-            Self::Ask(a) => a.invoke(cancellation).await,
+            Self::Locate(a) => a.invoke(routing, cancellation).await,
+            Self::Sweep(a) => a.invoke(routing, cancellation).await,
+            Self::Brief(a) => a.invoke(routing, cancellation).await,
+            Self::Verify(a) => a.invoke(routing, cancellation).await,
+            Self::Blast(a) => a.invoke(routing, cancellation).await,
+            Self::Invariants(a) => a.invoke(routing, cancellation).await,
+            Self::Archaeology(a) => a.invoke(routing, cancellation).await,
+            Self::Route(a) => a.invoke(routing, cancellation).await,
+            Self::Ask(a) => a.invoke(routing, cancellation).await,
             Self::Pack(a) => a.invoke(cancellation),
-            Self::Warm(a) => a.invoke(cancellation).await,
-            Self::Calibrate(a) => a.invoke(cancellation).await,
+            Self::Warm(a) => a.invoke(routing, cancellation).await,
+            Self::Calibrate(a) => a.invoke(routing, cancellation).await,
             Self::Doctor(a) => a.invoke(cancellation),
-            Self::Session(a) => a.invoke(cancellation),
-            Self::Mcp(a) => a.invoke(cancellation).await,
+            Self::Session(a) => a.invoke(routing, cancellation).await,
+            Self::Mcp(a) => a.invoke(routing, cancellation).await,
+            Self::Daemon(a) => a.invoke(cancellation).await,
             Command::Config(args) => args.invoke(&AppHome::resolve()?, cancellation),
-            Command::Auth(args) => args.invoke(&AppHome::resolve()?, cancellation).await,
+            Command::Auth(args) => {
+                args.invoke(&AppHome::resolve()?, routing, cancellation)
+                    .await
+            }
             Command::Cache(args) => args.invoke(),
             Command::Home(args) => args.invoke(),
         }

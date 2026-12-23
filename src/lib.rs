@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod credentials;
 mod ctmp_provider;
+pub mod daemon;
 pub mod domain;
 pub mod index;
 pub mod logging_init;
@@ -94,7 +95,7 @@ pub fn main() -> eyre::Result<()> {
     logging_init::init_logging(&cli.global_args, cancellation_token.clone())?;
 
     // Invoke whatever command was requested and render its output once at the top level
-    let serving = cli.serves_mcp();
+    let serving = cli.serves_long_lived();
     let requested_output_format = cli.global_args.output_format;
     cancellation_token.with_scope(|cancellation| {
         let output = cli.invoke(&cancellation)?;

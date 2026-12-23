@@ -1,6 +1,10 @@
 use crate::cli::analysis_args::AnalysisArgs;
 use crate::cli::auth_helper;
 use crate::cli::output::CliOutput;
+use crate::daemon::DaemonAuthPolicy;
+use crate::daemon::DaemonOperation;
+use crate::daemon::DaemonReply;
+use crate::daemon::DaemonRoutingMode;
 use crate::domain::ReasoningEffort;
 use crate::operations::InvariantsRequest;
 use crate::operations::invariants;
@@ -28,7 +32,11 @@ pub struct InvariantsArgs {
 }
 
 impl InvariantsArgs {
-    pub(crate) async fn invoke(self, c: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub(crate) async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        c: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
         let (target, state_dir) = self.target.resolve().await?;
         let request = InvariantsRequest {
             target,
@@ -37,6 +45,19 @@ impl InvariantsArgs {
 
             effort: self.effort.unwrap_or(ReasoningEffort::High),
         };
+        if let Some(client) = auth_helper::try_daemon(routing, c).await? {
+            let DaemonReply::Brief(report) = client
+                .call(
+                    DaemonOperation::Invariants(request),
+                    DaemonAuthPolicy::for_cli(self.login),
+                    c,
+                )
+                .await?
+            else {
+                eyre::bail!("unexpected daemon reply for invariants");
+            };
+            return Ok(CliOutput::facet(*report));
+        }
         let runtime = auth_helper::runtime(self.login, c).await?;
         Ok(CliOutput::facet(invariants(request, &runtime, c).await?))
     }

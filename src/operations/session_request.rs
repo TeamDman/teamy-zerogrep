@@ -2,8 +2,11 @@ use crate::domain::NamedRoot;
 use crate::domain::RootAlias;
 use crate::domain::SessionId;
 use crate::packer::PackConfig;
+use facet::Facet;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Facet)]
+#[repr(u8)]
+#[facet(rename_all = "snake_case")]
 pub enum SessionRequest {
     Create(SessionId, PackConfig),
     List,

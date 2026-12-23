@@ -1,11 +1,11 @@
+use crate::cli::auth_helper;
 use crate::cli::output::CliOutput;
+use crate::daemon::DaemonRoutingMode;
 use crate::operations::SessionRequest;
-use crate::operations::run_session;
-use crate::paths::CacheHome;
-use crate::session::SessionStore;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
+use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
 
 /// List persisted session IDs.
@@ -18,12 +18,18 @@ pub struct SessionListArgs {
 }
 
 impl SessionListArgs {
-    pub(crate) fn invoke(self, c: &CancellationScope) -> eyre::Result<CliOutput> {
-        let request = SessionRequest::List;
-        let store = SessionStore::new(
-            &CacheHome::resolve()?,
-            self.state_dir.as_deref().map(std::path::Path::new),
-        )?;
-        Ok(CliOutput::facet(run_session(request, &store, c)?))
+    pub(crate) async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        c: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
+        let report = auth_helper::run_session_routed(
+            SessionRequest::List,
+            self.state_dir.map(PathBuf::from),
+            routing,
+            c,
+        )
+        .await?;
+        Ok(CliOutput::facet(report))
     }
 }

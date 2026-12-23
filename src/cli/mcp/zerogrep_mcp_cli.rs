@@ -1,5 +1,6 @@
 use super::serve;
 use crate::cli::output::CliOutput;
+use crate::daemon::DaemonRoutingMode;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
@@ -20,9 +21,13 @@ pub enum McpCommand {
 }
 
 impl McpArgs {
-    pub(crate) async fn invoke(self, cancellation: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub(crate) async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        cancellation: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
         match self.command {
-            McpCommand::Serve(args) => args.invoke(cancellation).await,
+            McpCommand::Serve(args) => args.invoke(routing, cancellation).await,
         }
     }
 }

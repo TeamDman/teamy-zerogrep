@@ -30,6 +30,7 @@ use teamy_zerogrep::config::AppConfig;
 use teamy_zerogrep::config::ConfigShowReport;
 use teamy_zerogrep::credentials::AuthStatusReport;
 use teamy_zerogrep::domain::SessionId;
+use teamy_zerogrep::domain::TokenBudget;
 use teamy_zerogrep::operations::DoctorReport;
 use teamy_zerogrep::operations::SessionReport;
 use teamy_zerogrep::paths::AppHome;
@@ -150,7 +151,10 @@ async fn binary_exports_and_serves_v3_models_and_read_commands() -> Result<()> {
         assert_eq!(list.models.len(), 2);
         assert_eq!(list.models[0].id, SAVANT_MODEL);
         assert!(list.models[0].supports_tools);
-        assert_eq!(list.models[0].context_window_tokens, Some(4_000_000));
+        assert_eq!(
+            list.models[0].context_window_tokens,
+            Some(u64::from(TokenBudget::MAX))
+        );
         assert_eq!(list.models[1].id, SNAP_MODEL);
         assert_eq!(
             list.models[1].context_window_tokens,
@@ -316,8 +320,11 @@ fn assert_streamed_chat_frames(descriptor: &ModDescriptor, raw_frames: &[String]
     let usage = usage.as_ref().expect("usage should be present");
     assert_eq!(usage.prompt_tokens, Some(321));
     assert_eq!(usage.generated_tokens, Some(42));
-    assert_eq!(usage.model_maximum_context, Some(4_000_000));
-    assert_eq!(usage.loaded_context, Some(4_000_000));
+    assert_eq!(
+        usage.model_maximum_context,
+        Some(u64::from(TokenBudget::MAX))
+    );
+    assert_eq!(usage.loaded_context, Some(u64::from(TokenBudget::MAX)));
     Ok(())
 }
 
@@ -386,7 +393,7 @@ async fn resident_auth_session_persists_across_login_chat_stream_and_logout() ->
                     r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#
                         .into(),
             }],
-            context_tokens: Some(4_000_000),
+            context_tokens: Some(u64::from(TokenBudget::MAX)),
         };
         let raw_frames = invoke_stream(
             &client,

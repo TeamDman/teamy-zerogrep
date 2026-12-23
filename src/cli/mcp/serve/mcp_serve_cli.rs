@@ -1,5 +1,7 @@
 use crate::cli::output::CliOutput;
 use crate::config::AppConfig;
+use crate::daemon::DaemonRoutingMode;
+use crate::daemon::resolve_client_state_dir;
 use crate::mcp::McpServer;
 use crate::mcp::McpState;
 use crate::paths::AppHome;
@@ -23,11 +25,16 @@ pub struct McpServeArgs {
 }
 
 impl McpServeArgs {
-    pub(crate) async fn invoke(self, cancellation: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub(crate) async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        cancellation: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
+        let state_dir = resolve_client_state_dir(self.state_dir)?;
         let home = AppHome::resolve()?;
         let cache = CacheHome::resolve()?;
         let config = AppConfig::load(&home)?;
-        let state = McpState::new(home, cache, self.state_dir, &config)?;
+        let state = McpState::new(home, cache, state_dir, &config)?.with_daemon_routing(routing);
         McpServer::serve(
             Arc::new(state),
             BufReader::new(io::stdin()),

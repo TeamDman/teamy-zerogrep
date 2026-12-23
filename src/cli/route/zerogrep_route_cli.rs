@@ -2,6 +2,10 @@ use crate::cli::analysis_args;
 use crate::cli::analysis_args::AnalysisArgs;
 use crate::cli::auth_helper;
 use crate::cli::output::CliOutput;
+use crate::daemon::DaemonAuthPolicy;
+use crate::daemon::DaemonOperation;
+use crate::daemon::DaemonReply;
+use crate::daemon::DaemonRoutingMode;
 use crate::operations::RouteRequest;
 use crate::operations::route;
 use arbitrary::Arbitrary;
@@ -28,13 +32,30 @@ pub struct RouteArgs {
 }
 
 impl RouteArgs {
-    pub(crate) async fn invoke(self, c: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub(crate) async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        c: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
         let (target, state_dir) = self.target.resolve().await?;
         let request = RouteRequest {
             target,
             state_dir,
             task: analysis_args::input("task", self.task, self.input)?,
         };
+        if let Some(client) = auth_helper::try_daemon(routing, c).await? {
+            let DaemonReply::Route(report) = client
+                .call(
+                    DaemonOperation::Route(request),
+                    DaemonAuthPolicy::for_cli(self.login),
+                    c,
+                )
+                .await?
+            else {
+                eyre::bail!("unexpected daemon reply for route");
+            };
+            return Ok(CliOutput::facet(report));
+        }
         let runtime = auth_helper::runtime(self.login, c).await?;
         Ok(CliOutput::facet(route(request, &runtime, c).await?))
     }

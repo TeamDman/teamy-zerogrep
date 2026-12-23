@@ -2,6 +2,10 @@ use crate::cli::analysis_args;
 use crate::cli::analysis_args::AnalysisArgs;
 use crate::cli::auth_helper;
 use crate::cli::output::CliOutput;
+use crate::daemon::DaemonAuthPolicy;
+use crate::daemon::DaemonOperation;
+use crate::daemon::DaemonReply;
+use crate::daemon::DaemonRoutingMode;
 use crate::domain::ReasoningEffort;
 use crate::operations::AskRequest;
 use crate::operations::ask;
@@ -32,7 +36,11 @@ pub struct AskArgs {
 }
 
 impl AskArgs {
-    pub(crate) async fn invoke(self, c: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub(crate) async fn invoke(
+        self,
+        routing: DaemonRoutingMode,
+        c: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
         let (target, state_dir) = self.target.resolve().await?;
         let request = AskRequest {
             target,
@@ -41,6 +49,19 @@ impl AskArgs {
 
             effort: self.effort.unwrap_or(ReasoningEffort::Low),
         };
+        if let Some(client) = auth_helper::try_daemon(routing, c).await? {
+            let DaemonReply::Ask(report) = client
+                .call(
+                    DaemonOperation::Ask(request),
+                    DaemonAuthPolicy::for_cli(self.login),
+                    c,
+                )
+                .await?
+            else {
+                eyre::bail!("unexpected daemon reply for ask");
+            };
+            return Ok(CliOutput::facet(*report));
+        }
         let runtime = auth_helper::runtime(self.login, c).await?;
         Ok(CliOutput::facet(ask(request, &runtime, c).await?))
     }
