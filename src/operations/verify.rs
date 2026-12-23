@@ -100,7 +100,8 @@ pub async fn verify_change(
         response_format: Some(primitive.format()?),
         tag: Some(primitive.name().into()),
         reasoning_effort: request.effort,
-
+        stream: true,
+        deadline_s: Some(180.0),
         ..Default::default()
     };
     let result = runtime.savant.complete(request, Some(&ledger), c).await?;

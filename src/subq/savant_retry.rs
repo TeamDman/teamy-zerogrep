@@ -7,7 +7,7 @@ use std::time::Duration;
 /// Busy and in-flight token responses consume separate wait budgets.
 #[derive(Debug, Default)]
 pub(super) struct SavantRetry {
-    pub retries: usize,
+    retries: usize,
     concurrent_s: f64,
     busy_s: f64,
     rng: fastrand::Rng,
@@ -33,13 +33,14 @@ impl SavantRetry {
             && *waited < limit
             && delay > 0.
         {
-            let seconds = delay.min(limit - *waited);
+            let seconds = delay.min(limit - *waited).max(err.retry_after_s());
             *waited += seconds;
             return Some(Duration::from_secs_f64(seconds));
         }
         let retryable = match err {
             SubqError::Http { status, .. } => RETRYABLE_STATUS.contains(status),
             SubqError::Transport(e) => !e.is_builder(),
+            SubqError::StreamIncomplete => true,
             _ => false,
         };
         if !retryable || self.retries + 1 >= config.retry_max_attempts {
@@ -52,6 +53,6 @@ impl SavantRetry {
             &mut self.rng,
         );
         self.retries += 1;
-        Some(Duration::from_secs_f64(delay))
+        Some(Duration::from_secs_f64(delay.max(err.retry_after_s())))
     }
 }

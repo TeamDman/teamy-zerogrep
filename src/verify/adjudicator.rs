@@ -309,7 +309,7 @@ impl Adjudicator {
     /// Ask one sufficiency question per bounded batch, then apply the thresholds globally.
     ///
     /// # Errors
-    /// Propagates cancellation, authentication and permanent client errors.
+    /// Propagates malformed answers, cancellation, authentication and permanent client errors.
     #[expect(
         clippy::too_many_arguments,
         reason = "the decision includes optional client and ledger plus explicit cancellation"
@@ -349,6 +349,8 @@ impl Adjudicator {
             )?;
             let mut response = match snap.decide(&state, &questions, Some(&tag), ledger, c).await {
                 Ok(response) => response,
+                // Skipping a malformed decision would keep findings without both scores.
+                Err(error @ SubqError::Parse(_)) => return Err(error),
                 Err(error) if error.is_non_retryable() => return Err(error),
                 Err(error) => {
                     return Ok(AdjudicationOutcome::skipped(
@@ -404,12 +406,12 @@ impl Adjudicator {
                         .unwrap_or_else(|| SEVERITIES[level].into()),
                 );
             }
-            if rel.is_some_and(|v| v < self.relevance_min)
-                || sup.is_some_and(|v| v < self.support_min)
+            if rel.is_some_and(|v| v >= self.relevance_min)
+                && sup.is_some_and(|v| v >= self.support_min)
             {
-                dropped.push(finding);
-            } else {
                 kept.push(finding);
+            } else {
+                dropped.push(finding);
             }
         }
         let sufficient = response.noul("sufficient_evidence");
@@ -449,4 +451,18 @@ impl Adjudicator {
             abstain_reason,
         }
     }
+}
+
+#[test]
+fn incomplete_scores_drop_findings() {
+    let mut response = SnapResponse::default();
+    for key in ["rel_0", "sup_1"] {
+        response
+            .answers
+            .insert(key.into(), SnapAnswer::Noul { noul: 1.0 });
+    }
+    let outcome = Adjudicator::default().filter(vec![VerifiedFinding::default(); 2], &response);
+    assert!(outcome.kept.is_empty());
+    assert_eq!(outcome.dropped.len(), 2);
+    assert!(outcome.abstain);
 }

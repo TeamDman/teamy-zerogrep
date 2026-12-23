@@ -6,6 +6,7 @@ use facet_value::value;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use teamy_cancellation::CancellationToken;
 use teamy_zerogrep::config::AppConfig;
 use teamy_zerogrep::credentials::AuthSessionStore;
@@ -26,6 +27,8 @@ use teamy_zerogrep::subq::SubqError;
 use teamy_zerogrep::subq::SubqRuntime;
 use teamy_zerogrep::subq::assert_strict_schema;
 use tokio::process::Command;
+use tokio::sync::Notify;
+use tokio::time;
 
 const EFFORT: ReasoningEffort = ReasoningEffort::Low;
 
@@ -90,10 +93,11 @@ fn answer(file: &str, kind: &str, quote: &str) -> Reply {
         _ => {}
     }
     let response = value!({
-        "choices":[{"message":{"content":(facet_json::to_string(&raw).unwrap())},"finish_reason":"stop"}],
+        "choices":[{"delta":{"content":(facet_json::to_string(&raw).unwrap())},"finish_reason":"stop"}],
         "usage":{"prompt_tokens":1000,"completion_tokens":81,"prompt_tokens_details":{"cached_tokens":750}}
     });
-    Reply::json(200, facet_json::to_string(&response).unwrap())
+    let event = facet_json::to_string(&response).unwrap();
+    Reply::stream(&format!("data: {event}\n\ndata: [DONE]\n\n"))
 }
 
 fn gate() -> Reply {
@@ -248,6 +252,68 @@ async fn local_commands_search_all_roots_before_auth() -> eyre::Result<()> {
 }
 
 #[tokio::test]
+async fn brief_and_verify_enforce_a_three_minute_first_answer_deadline() -> eyre::Result<()> {
+    async fn expect_deadline(
+        server: &MockServer,
+        call: impl Future<Output = eyre::Result<OmniscientBrief>>,
+    ) -> eyre::Result<()> {
+        tokio::pin!(call);
+        tokio::select! {
+            result = &mut call => {
+                eyre::bail!("unexpected completion before mock reply: {result:?}");
+            }
+            () = server.received.notified() => {}
+        }
+        // Keep the real clock for file and socket setup. Skip only the stalled response.
+        time::pause();
+        let started = time::Instant::now();
+        let result = time::timeout(Duration::from_secs(181), call).await;
+        let elapsed = started.elapsed();
+        time::resume();
+        let error = result?.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref::<SubqError>(), Some(SubqError::Deadline)),
+            "{error:?}"
+        );
+        assert!(elapsed >= Duration::from_secs(179), "{elapsed:?}");
+        Ok(())
+    }
+
+    CancellationToken::new()
+        .cancellable_scope(|c| async move {
+            let closed = Arc::new(Notify::new());
+            let stalled = || Reply::stream("").stall(&closed);
+            let server = MockServer::start(vec![stalled(), stalled()]).await?;
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            let rt = SubqRuntime::from_config(
+                &config(&server),
+                &CacheHome(dir.join("cache")),
+                logged_in(&c).await?,
+            )?;
+            let target = SessionTarget::AdHoc(roots(dir, false)?);
+            let request = BriefRequest {
+                target: target.clone(),
+                state_dir: None,
+                effort: EFFORT,
+                task: "fix lookup".into(),
+            };
+            expect_deadline(&server, brief(request, &rt, &c)).await?;
+            let request = VerifyRequest {
+                target,
+                state_dir: None,
+                effort: EFFORT,
+                task: "review lookup".into(),
+                diff: "diff --git a/core.rs b/core.rs".into(),
+            };
+            expect_deadline(&server, verify_change(request, &rt, &c)).await?;
+            assert_eq!(server.requests().len(), 2);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn cached_primitives_verify_adjudicate_and_account_across_roots() -> eyre::Result<()> {
     CancellationToken::new()
         .cancellable_scope(|c| async move {
@@ -362,6 +428,8 @@ fn assert_session_usage(
         assert_eq!(report.usage.cached_tokens, 750);
         cost += report.usage.cost_usd;
         let request = requests[2 * i].body.as_object().unwrap();
+        assert_eq!(request["stream"], value!(true));
+        assert_eq!(request["stream_options"], value!({"include_usage":true}));
         assert_eq!(
             request["prompt_cache_key"].as_string().unwrap().as_str(),
             key.as_str()
@@ -493,6 +561,10 @@ async fn live_review_distinguishes_clean_missing_and_grounded_changes() -> eyre:
             }
             let requests = server.requests();
             assert_eq!(requests.len(), 6);
+            assert_eq!(
+                requests[0].body.as_object().unwrap()["stream"],
+                value!(true)
+            );
             let text = query(&requests[0].body);
             for expected in [
                 "<unified_diff>",
@@ -869,6 +941,39 @@ async fn oversized_repository_falls_back_to_a_ranked_pack() -> eyre::Result<()> 
             let requests = server.requests();
             assert_eq!(requests.len(), 3);
             assert!(query(&requests[1].body).contains("<focus_pack"));
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn failed_fallback_ranking_stops_before_savant() -> eyre::Result<()> {
+    CancellationToken::new()
+        .cancellable_scope(|c| async move {
+            let server = MockServer::start(vec![Reply::json(200, r#"{"answers":{}}"#)]).await?;
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            let mut cfg = config(&server);
+            cfg.values.max_context_tokens = 500;
+            let rt = SubqRuntime::from_config(
+                &cfg,
+                &CacheHome(dir.join("cache")),
+                logged_in(&c).await?,
+            )?;
+            let target = SessionTarget::AdHoc(roots(dir, false)?);
+            fs::write(dir.join("peer/large.rs"), "fn large() {}\n".repeat(1000))?;
+            let request = BriefRequest {
+                target,
+                state_dir: None,
+                task: "fix lookup".into(),
+                effort: EFFORT,
+            };
+            let error = brief(request, &rt, &c).await.unwrap_err().to_string();
+            assert!(error.contains("fallback Snap ranking failed"), "{error}");
+            assert!(error.contains("missing answer for q0"), "{error}");
+            let requests = server.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].path, "/v1/systemone");
             Ok(())
         })
         .await

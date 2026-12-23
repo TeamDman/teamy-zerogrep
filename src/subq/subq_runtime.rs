@@ -35,6 +35,7 @@ impl SubqRuntime {
         auth: Arc<AuthSessionStore>,
     ) -> eyre::Result<Self> {
         let v = &config.values;
+        AppConfig::validate_endpoint(&v.subq_base_url)?;
         let max_context_tokens = TokenBudget::new(v.max_context_tokens)?;
         eyre::ensure!(
             v.max_input_tpm > 0 && v.request_timeout_secs > 0,
@@ -70,8 +71,9 @@ impl SubqRuntime {
                 calibration: Calibration::load(cache_home)?,
             },
         )?);
-        let snap =
-            Arc::new(SnapClient::new(http, base_url, Arc::clone(&auth)).with_model(&v.snap_model)?);
+        let snap = Arc::new(
+            SnapClient::new(http, base_url, Arc::clone(&auth))?.with_model(&v.snap_model)?,
+        );
         Ok(Self {
             auth,
             pacer,
@@ -82,4 +84,28 @@ impl SubqRuntime {
             max_context_tokens,
         })
     }
+}
+
+#[test]
+fn direct_library_entry_points_reject_plaintext_remote_endpoints() -> eyre::Result<()> {
+    use super::SubqError;
+
+    let mut config = AppConfig::default();
+    config.values.subq_base_url = "http://api.subq.ai/v1".into();
+    let url = &config.values.subq_base_url;
+    let auth = Arc::new(AuthSessionStore::default());
+    let dir = tempfile::tempdir()?;
+    let cache = CacheHome(dir.path().into());
+    let error = SubqRuntime::from_config(&config, &cache, Arc::clone(&auth)).unwrap_err();
+    assert!(error.to_string().contains("HTTPS"));
+    assert!(matches!(
+        SnapClient::new(Client::new(), url, auth),
+        Err(SubqError::Config(_))
+    ));
+    let mut policy = SavantClientConfig {
+        base_url: url.clone(),
+        ..Default::default()
+    };
+    assert!(matches!(policy.validate(), Err(SubqError::Config(_))));
+    Ok(())
 }

@@ -63,22 +63,48 @@ impl SubqCall {
         })
     }
 
-    pub async fn respond(mut self, reply: Value) -> eyre::Result<Value> {
-        let body = facet_json::to_string(&reply)?;
+    async fn write_response(mut self, mime: &str, body: &str) -> eyre::Result<Value> {
         let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         self.socket.write_all(response.as_bytes()).await?;
         Ok(self.body)
     }
 
+    pub async fn respond(self, reply: Value) -> eyre::Result<Value> {
+        self.write_response("application/json", &facet_json::to_string(&reply)?)
+            .await
+    }
+
     pub async fn savant(self, answer: Value) -> eyre::Result<Value> {
         let content = facet_json::to_string(&answer)?;
+        let usage = value!({"prompt_tokens":1200,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":900}});
+        if self
+            .body
+            .as_object()
+            .unwrap()
+            .get("stream")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let chunk = value!({
+                "choices":[{"delta":{"content":(content)},"finish_reason":"stop"}],
+                "usage":(usage)
+            });
+            let event = facet_json::to_string(&chunk)?;
+            return self
+                .write_response(
+                    "text/event-stream",
+                    &format!("data: {event}\n\ndata: [DONE]\n\n"),
+                )
+                .await;
+        }
         self.respond(value!({
             "choices":[{"message":{"content":(content)},"finish_reason":"stop"}],
-            "usage":{"prompt_tokens":1200,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":900}}
-        })).await
+            "usage":(usage)
+        }))
+        .await
     }
 
     pub async fn acknowledge(self) -> eyre::Result<Value> {

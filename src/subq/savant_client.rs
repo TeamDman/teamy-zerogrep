@@ -31,6 +31,7 @@ use facet_value::Value;
 use reqwest::Client;
 use std::io;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
@@ -51,12 +52,13 @@ pub struct SavantClient {
     gate: Arc<BigCallGate>,
     counter: RwLock<TokenCounter>,
     concurrency: Semaphore,
+    cooldown_until: Mutex<Option<Instant>>,
     streaming_rejected: AtomicBool,
 }
 
 impl SavantClient {
     /// # Errors
-    /// Rejects floating model aliases and invalid retry or timing policies.
+    /// Rejects invalid endpoints, floating model aliases and invalid timing policies.
     pub fn new(
         http: Client,
         mut config: SavantClientConfig,
@@ -74,6 +76,7 @@ impl SavantClient {
             gate,
             counter: RwLock::new(counter),
             concurrency: Semaphore::new(SAVANT_MAX_CONCURRENCY),
+            cooldown_until: Mutex::default(),
             streaming_rejected: AtomicBool::new(false),
         })
     }
@@ -107,6 +110,7 @@ impl SavantClient {
             .acquire()
             .await
             .map_err(|_error| SubqError::Cancelled)?;
+        http::wait_for_cooldown(&self.cooldown_until).await;
         let url = format!(
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
@@ -124,7 +128,14 @@ impl SavantClient {
                     .ok_or_else(|| SubqError::Config("deadline is out of range".into()))
             })
             .transpose()?;
-        let post = http::post(&self.http, &url, &self.auth, payload, attempts);
+        let post = http::post(
+            &self.http,
+            &url,
+            &self.auth,
+            payload,
+            attempts,
+            &self.cooldown_until,
+        );
         let response = match deadline {
             Some(at) => timeout_at(at, post)
                 .await
@@ -149,9 +160,13 @@ impl SavantClient {
         c: &CancellationScope,
     ) -> Result<SavantManyResult, SubqError> {
         let mut retry = SavantRetry::default();
+        let mut total_attempts = 0;
         loop {
-            let attempts = retry.retries + 1;
-            let error = match self.send(request, &payload, attempts, estimate, c).await {
+            total_attempts += 1;
+            let error = match self
+                .send(request, &payload, total_attempts, estimate, c)
+                .await
+            {
                 Ok(result) => return Ok(result),
                 Err(error) => error,
             };
@@ -171,7 +186,7 @@ impl SavantClient {
             let Some(delay) = retry.delay(&error, &self.config) else {
                 return Err(error);
             };
-            tracing::debug!(attempts, ?delay, %error, "retrying Savant request");
+            tracing::debug!(attempts = total_attempts, ?delay, %error, "retrying Savant request");
             sleep(delay).await;
         }
     }
@@ -245,22 +260,26 @@ impl SavantClient {
         let mut usage = SavantUsage::default();
         let mut attempts = 0;
         loop {
-            let mut batch = self.batch(&request, ledger, c).await?;
+            let mut outcome = self.batch(&request, ledger, c).await;
+            if let Err(SubqError::Http { attempts: sent, .. }) = &mut outcome {
+                *sent += attempts;
+            }
+            let mut batch = outcome?;
             usage += batch.usage;
             attempts += batch.attempts;
             let mut result = batch.results.pop().ok_or(SubqError::Truncated)?;
-            if result.content.trim().is_empty() {
-                if empty {
-                    return Err(SubqError::Truncated);
-                }
-                empty = true;
-                request.reasoning_effort = ReasoningEffort::Low;
-            } else if result.finish_reason.as_deref() == Some("length") {
+            if result.finish_reason.as_deref() == Some("length") {
                 if truncations >= 2 || request.max_tokens >= MAX_TRUNCATION_RETRY_TOKENS {
                     return Err(SubqError::Truncated);
                 }
                 truncations += 1;
                 request.max_tokens = (request.max_tokens * 3 / 2).min(MAX_TRUNCATION_RETRY_TOKENS);
+            } else if result.content.trim().is_empty() {
+                if empty {
+                    return Err(SubqError::Truncated);
+                }
+                empty = true;
+                request.reasoning_effort = ReasoningEffort::Low;
             } else if request.response_format.is_some() && result.parsed.is_none() {
                 if malformed {
                     return Err(SubqError::Parse("expected structured JSON output".into()));

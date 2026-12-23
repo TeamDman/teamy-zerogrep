@@ -28,6 +28,7 @@ pub(super) struct SavantResponse {
     streamed: bool,
     ttft_s: Option<f64>,
     early_closed: bool,
+    saw_done: bool,
 }
 
 async fn wait_until(deadline: Option<Instant>) {
@@ -47,6 +48,7 @@ impl SavantResponse {
             streamed,
             ttft_s: None,
             early_closed: false,
+            saw_done: false,
         }
     }
 
@@ -149,13 +151,16 @@ impl SavantResponse {
                 next = stream.next() => next,
             };
             let Some(bytes) = next else {
-                self.line(&buffer, request.n)?;
+                if !buffer.is_empty() && self.line(&buffer, request.n)? {
+                    self.saw_done = true;
+                }
                 break;
             };
             for part in bytes?.split_inclusive(|b| *b == b'\n') {
                 buffer.extend_from_slice(part);
                 if part.ends_with(b"\n") {
                     if self.line(&buffer, request.n)? {
+                        self.saw_done = true;
                         return Ok(());
                     }
                     buffer.clear();
@@ -174,6 +179,9 @@ impl SavantResponse {
                     SubqError::Config("early close grace is out of range".into())
                 })?);
             }
+        }
+        if self.streamed && !self.early_closed && !self.saw_done {
+            return Err(SubqError::StreamIncomplete);
         }
         Ok(())
     }
@@ -199,10 +207,10 @@ impl SavantResponse {
             result.tag.clone_from(&request.tag);
             result.streamed = self.streamed;
             chars += result.content.chars().count() + result.reasoning_chars;
-            if result.content.trim().is_empty() {
-                errors.push(format!("choice {index}: empty output"));
-            } else if result.finish_reason.as_deref() == Some("length") {
+            if result.finish_reason.as_deref() == Some("length") {
                 errors.push(format!("choice {index}: truncated"));
+            } else if result.content.trim().is_empty() {
+                errors.push(format!("choice {index}: empty output"));
             } else if request.response_format.is_some() {
                 match parse_json_content(&result.content) {
                     Ok(parsed) => result.parsed = Some(parsed),

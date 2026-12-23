@@ -144,16 +144,11 @@ impl<'a> SnapSweeper<'a> {
                                 }
                             }
                         }
-                        Err(SubqError::Http {
-                            status: 400 | 413 | 422,
-                            ..
-                        }) if job.len() > 1 => {
+                        Err(e) if e.is_fatal_snap_http() => return Err(e),
+                        Err(e) if job.len() > 1 && e.is_size_limit_http() => {
                             let mid = job.start + job.len() / 2;
                             pending.push(mid..job.end);
                             pending.push(job.start..mid);
-                        }
-                        Err(e @ (SubqError::Auth(_) | SubqError::Cancelled | SubqError::Io(_))) => {
-                            return Err(e);
                         }
                         Err(e) => usage.errors.push(format!("{tag} shard {job:?}: {e}")),
                     }
@@ -176,7 +171,7 @@ impl<'a> SnapSweeper<'a> {
     /// Score every outline for a caller-supplied question.
     ///
     /// # Errors
-    /// Propagates missing credentials, cancellation and ledger failures.
+    /// Propagates permanent request errors, missing credentials, cancellation and ledger failures.
     #[expect(
         clippy::too_many_arguments,
         reason = "Callers supply the three independent Snap prompt strings and per-call context"
@@ -218,7 +213,7 @@ impl<'a> SnapSweeper<'a> {
     /// Score full-source candidates through three separate edit questions.
     ///
     /// # Errors
-    /// Propagates missing credentials, cancellation and ledger failures.
+    /// Propagates permanent request errors, missing credentials, cancellation and ledger failures.
     pub async fn judge_lenses(
         &self,
         task: &str,
@@ -273,7 +268,7 @@ impl<'a> SnapSweeper<'a> {
     /// Score numbered function bodies, optionally requiring all checklist conditions.
     ///
     /// # Errors
-    /// Propagates missing credentials, cancellation and ledger failures.
+    /// Propagates permanent request errors, missing credentials, cancellation and ledger failures.
     #[expect(
         clippy::too_many_arguments,
         reason = "The rule, its optional checklist, source and outline maps are distinct inputs"
@@ -388,9 +383,7 @@ impl<'a> SnapSweeper<'a> {
             .await
         {
             Ok(resp) => resp,
-            Err(e @ (SubqError::Auth(_) | SubqError::Cancelled | SubqError::Io(_))) => {
-                return Err(e);
-            }
+            Err(e) if e.is_fatal_snap_http() => return Err(e),
             Err(e) => {
                 usage.errors.push(format!("{tag}: {e}"));
                 return Ok((vec![], usage));
@@ -423,7 +416,7 @@ impl<'a> SnapSweeper<'a> {
     /// Rerank up to sixty candidates by outline.
     ///
     /// # Errors
-    /// Propagates authentication, cancellation, ledger and invalid question errors.
+    /// Propagates permanent request errors, missing credentials, cancellation and ledger failures.
     pub async fn choice_rerank(
         &self,
         task: &str,
@@ -459,7 +452,7 @@ impl<'a> SnapSweeper<'a> {
     /// Rerank the leading sixteen files with up to 920,000 characters of full text.
     ///
     /// # Errors
-    /// Propagates authentication, cancellation, ledger and invalid question errors.
+    /// Propagates permanent request errors, missing credentials, cancellation and ledger failures.
     pub async fn fulltext_choice_rerank(
         &self,
         task: &str,

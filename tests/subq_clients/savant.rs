@@ -101,20 +101,24 @@ fn schema() -> Value {
 #[test]
 fn strict_schema_and_json_recovery() -> eyre::Result<()> {
     let valid = schema();
-    assert_strict_schema(&value!({"type":"array","items":(valid.clone())}))?;
+    let nested = |child: Value| value!({"type":"object","properties":{"x":(child)},"required":["x"],"additionalProperties":false});
+    let array = value!({"type":"array","items":(valid.clone())});
+    assert_strict_schema(&nested(array.clone()))?;
     assert_eq!(
         json_schema_format("ack", valid.clone())?,
         value!({"type":"json_schema","json_schema":{"name":"ack","strict":true,"schema":(valid)}})
     );
     for bad in [
+        array,
+        value!({"type":"string"}),
         value!({"type":"object","properties":{},"required":[]}),
         value!({"type":"object","properties":{"x":{}},"required":[],"additionalProperties":false}),
         value!({"type":"object","properties":{"x":{}},"required":["y"],"additionalProperties":false}),
         value!({"type":"object","properties":{"x":{}},"required":["x","x"],"additionalProperties":false}),
-        value!({"type":"array","items":{"type":["object","null"]}}),
-        value!({"anyOf":[{"type":"string","format":"date-time"}]}),
-        value!({"oneOf":[{"type":"string","format":"date"}]}),
-        value!({"allOf":[{"type":"string","format":"time"}]}),
+        nested(value!({"type":"array","items":{"type":["object","null"]}})),
+        nested(value!({"anyOf":[{"type":"string","format":"date-time"}]})),
+        nested(value!({"oneOf":[{"type":"string","format":"date"}]})),
+        nested(value!({"allOf":[{"type":"string","format":"time"}]})),
     ] {
         assert!(matches!(
             json_schema_format("bad", bad),
@@ -304,7 +308,65 @@ async fn parses_plain_and_split_sse_replies_and_fetches_a_fresh_key() -> eyre::R
 }
 
 #[tokio::test]
-async fn stream_rejection_falls_back_without_spending_a_retry() -> eyre::Result<()> {
+async fn missing_done_retries_even_after_valid_json_and_respects_attempt_limit() -> eyre::Result<()>
+{
+    CancellationToken::new()
+        .with_async_scope(|scope| async move {
+            let event = concat!(
+                r#"data: {"choices":[{"delta":{"content":"{\"ok\":true}"},"finish_reason":"stop"}]}"#,
+                "\n\n"
+            );
+            let server = MockServer::start(vec![
+                Reply::stream(event),
+                Reply::stream(event),
+                Reply::stream(event),
+                Reply::stream(&format!("{event}data: [DONE]\n\n")),
+            ])
+            .await?;
+            let config = SavantClientConfig {
+                retry_max_attempts: 2,
+                ..policy(&server)
+            };
+            let savant = client(config, logged_in(&scope).await?)?;
+            let streamed = SavantRequest {
+                stream: true,
+                response_format: Some(json_schema_format("ack", schema())?),
+                ..request()
+            };
+            let error = savant.complete(streamed.clone(), None, &scope).await.unwrap_err();
+            assert!(matches!(error, SubqError::StreamIncomplete));
+            assert_eq!(error.to_string(), "Savant SSE stream ended before [DONE]");
+            assert_eq!(server.requests().len(), 2);
+
+            let result = savant.complete(streamed, None, &scope).await?;
+            assert_eq!(result.attempts, 2);
+            assert_eq!(result.parsed, Some(value!({"ok":true})));
+            assert_eq!(server.requests().len(), 4);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn done_at_eof_without_trailing_newline_completes_stream() -> eyre::Result<()> {
+    CancellationToken::new()
+        .with_async_scope(|scope| async move {
+            let (server, savant) =
+                connected(vec![Reply::stream(STREAM.trim_end())], &scope).await?;
+            let streamed = SavantRequest {
+                stream: true,
+                ..request()
+            };
+            let result = savant.complete(streamed, None, &scope).await?;
+            assert_eq!(result.content, "hello🌍");
+            assert_eq!(server.requests().len(), 1);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn stream_rejection_falls_back_and_counts_both_posts() -> eyre::Result<()> {
     CancellationToken::new()
         .with_async_scope(|scope| async move {
             for status in [400, 422] {
@@ -324,7 +386,7 @@ async fn stream_rejection_falls_back_without_spending_a_retry() -> eyre::Result<
                     )
                     .await?;
                 assert!(!result.streamed && result.ttft_s.is_none());
-                assert_eq!(result.attempts, 1);
+                assert_eq!(result.attempts, 2);
                 let sent = server.requests();
                 assert_eq!(sent.len(), 2);
                 assert_eq!(sent[0].body.as_object().unwrap()["stream"], value!(true));
@@ -342,8 +404,7 @@ const TWO_STOPS: &str = concat!(
 );
 
 #[tokio::test]
-async fn complete_many_closes_a_stalled_stream_after_two_stops_and_bills_once() -> eyre::Result<()>
-{
+async fn target_valid_closes_a_stalled_stream_without_done_and_bills_once() -> eyre::Result<()> {
     CancellationToken::new()
         .with_async_scope(|scope| async move {
             let closed = Arc::new(Notify::new());
@@ -486,6 +547,75 @@ async fn retries_transport_rate_limits_and_server_failures_but_stops_on_client_e
 }
 
 #[tokio::test]
+async fn retry_after_delays_busy_retry_and_concurrent_savant_calls() -> eyre::Result<()> {
+    CancellationToken::new()
+        .with_async_scope(|scope| async move {
+            let server = MockServer::start(vec![
+                Reply::json(429, "model busy").retry_after("0.125"),
+                Reply::json(503, "unavailable").retry_after("0.125"),
+                ack(5, 0),
+                ack(5, 0),
+            ])
+            .await?;
+            let config = SavantClientConfig {
+                retry_max_attempts: 1,
+                ..policy(&server)
+            };
+            let savant = client(config, logged_in(&scope).await?)?;
+            let call = || savant.complete_many(request(), None, &scope);
+            assert!(matches!(
+                call().await,
+                Err(SubqError::Http {
+                    status: 503,
+                    attempts: 2,
+                    retry_after_s: Some(0.125),
+                    ..
+                })
+            ));
+            // The final 503 must still delay other callers sharing this client.
+            let (a, b) = tokio::try_join!(call(), call())?;
+            assert_eq!((a.attempts, b.attempts), (1, 1));
+            let requests = server.requests();
+            assert_eq!(requests.len(), 4);
+            let cooldown = Duration::from_millis(125);
+            assert!(requests[1].received_at - requests[0].received_at >= cooldown);
+            assert!(requests[2].received_at - requests[1].received_at >= cooldown);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_another_calls_cooldown_before_dispatch() -> eyre::Result<()> {
+    CancellationToken::new()
+        .with_async_scope(|scope| async move {
+            let server =
+                MockServer::start(vec![Reply::json(429, "busy").retry_after("45")]).await?;
+            let config = SavantClientConfig {
+                retry_max_attempts: 1,
+                ..policy(&server)
+            };
+            let savant = client(config, logged_in(&scope).await?)?;
+            let call = || savant.complete(request(), None, &scope);
+            assert!(matches!(
+                call().await,
+                Err(SubqError::Http { status: 429, .. })
+            ));
+            let (result, ()) = timeout(BOUND, async {
+                tokio::join!(biased;
+                    call(),
+                    async { scope.request_cancel("cancel while cooling down"); }
+                )
+            })
+            .await?;
+            assert!(matches!(result, Err(SubqError::Cancelled)));
+            assert_eq!(server.requests().len(), 1);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn concurrent_input_and_busy_waits_have_independent_finite_budgets() -> eyre::Result<()> {
     CancellationToken::new()
         .with_async_scope(|scope| async move {
@@ -507,7 +637,7 @@ async fn concurrent_input_and_busy_waits_have_independent_finite_budgets() -> ey
             };
             let savant = client(config, logged_in(&scope).await?)?;
             let result = timeout(BOUND, savant.complete(request(), None, &scope)).await??;
-            assert_eq!(result.attempts, 1);
+            assert_eq!(result.attempts, 3);
             assert_eq!(server.requests().len(), 3);
             for is_busy in [false, true] {
                 let error = timeout(BOUND, savant.complete(request(), None, &scope))
@@ -517,7 +647,7 @@ async fn concurrent_input_and_busy_waits_have_independent_finite_budgets() -> ey
                     error,
                     SubqError::Http {
                         status: 429,
-                        attempts: 1,
+                        attempts: 2,
                         ..
                     }
                 ));
@@ -543,7 +673,7 @@ async fn empty_length_and_structured_retries_preserve_usage_and_adjust_the_paylo
         .with_async_scope(|scope| async move {
             let (server, savant) = connected(
                 vec![
-                    answer("", "length")?,
+                    answer("", "stop")?,
                     ack(40, 4),
                     answer("incomplete", "length")?,
                     ack(40, 4),
@@ -591,13 +721,72 @@ async fn empty_length_and_structured_retries_preserve_usage_and_adjust_the_paylo
 }
 
 #[tokio::test]
+async fn reasoning_only_length_grows_budget_without_reducing_effort() -> eyre::Result<()> {
+    CancellationToken::new()
+        .with_async_scope(|scope| async move {
+            let truncated = || Reply::json(
+                200,
+                r#"{"choices":[{"message":{"content":null,"reasoning":"thinking..."},"finish_reason":"length"}]}"#,
+            );
+            let (server, savant) = connected(vec![truncated(), ack(40, 4), truncated()], &scope).await?;
+            let result = savant.complete(request(), None, &scope).await?;
+            assert_eq!(result.content, r#"{"ok":true}"#);
+            assert_eq!(result.attempts, 2);
+            let sent = server.requests();
+            assert_eq!(sent.len(), 2);
+            let first = sent[0].body.as_object().unwrap();
+            let retry = sent[1].body.as_object().unwrap();
+            assert_eq!(first["max_tokens"], value!(24000));
+            assert_eq!(retry["max_tokens"], value!(36000));
+            assert_eq!(first["reasoning_effort"], value!("high"));
+            assert_eq!(retry["reasoning_effort"], value!("high"));
+
+            let batch = savant.complete_many(request(), None, &scope).await?;
+            assert_eq!(batch.errors, ["choice 0: truncated"]);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn failed_recovery_counts_every_post_across_batches() -> eyre::Result<()> {
+    CancellationToken::new()
+        .with_async_scope(|scope| async move {
+            let (server, savant) = connected(
+                vec![
+                    answer("partial", "length")?,
+                    Reply::json(429, "model busy"),
+                    Reply::json(422, "invalid model"),
+                ],
+                &scope,
+            )
+            .await?;
+            let error = savant.complete(request(), None, &scope).await.unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    SubqError::Http {
+                        status: 422,
+                        attempts: 3,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            assert_eq!(server.requests().len(), 3);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn truncation_retries_are_bounded() -> eyre::Result<()> {
     CancellationToken::new()
         .with_async_scope(|scope| async move {
             let (server, savant) = connected(
                 vec![
-                    answer("", "length")?,
-                    answer("", "length")?,
+                    answer("", "stop")?,
+                    answer("", "stop")?,
                     answer("partial", "length")?,
                     answer("partial", "length")?,
                     answer("partial", "length")?,

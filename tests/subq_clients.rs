@@ -30,6 +30,7 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 async fn logged_in(c: &CancellationScope) -> eyre::Result<Arc<AuthSessionStore>> {
     let auth = Arc::new(AuthSessionStore::default());
@@ -52,6 +53,7 @@ fn ack(prompt_tokens: usize, cached_tokens: usize) -> Reply {
 
 struct Reply {
     status: u16,
+    retry_after: Option<&'static str>,
     chunks: Vec<Vec<u8>>,
     closed: Option<Arc<Notify>>,
 }
@@ -59,6 +61,7 @@ impl Reply {
     fn json(status: u16, body: impl Into<String>) -> Self {
         Self {
             status,
+            retry_after: None,
             chunks: vec![body.into().into_bytes()],
             closed: None,
         }
@@ -66,9 +69,14 @@ impl Reply {
     fn stream(body: &str) -> Self {
         Self {
             status: 200,
+            retry_after: None,
             chunks: body.as_bytes().chunks(13).map(<[u8]>::to_vec).collect(),
             closed: None,
         }
+    }
+    fn retry_after(mut self, value: &'static str) -> Self {
+        self.retry_after = Some(value);
+        self
     }
     fn stall(mut self, closed: &Arc<Notify>) -> Self {
         self.closed = Some(Arc::clone(closed));
@@ -83,8 +91,11 @@ impl Reply {
         } else {
             "application/json"
         };
+        let retry_after = self
+            .retry_after
+            .map_or_else(String::new, |s| format!("Retry-After: {s}\r\n"));
         let headers = format!(
-            "HTTP/1.1 {} Mock\r\nContent-Type: {mime}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} Mock\r\n{retry_after}Content-Type: {mime}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             self.status
         );
         socket.write_all(headers.as_bytes()).await?;
@@ -111,6 +122,7 @@ impl Reply {
 
 #[derive(Clone, Debug)]
 struct Captured {
+    received_at: Instant,
     path: String,
     authorization: String,
     body: Value,
@@ -143,6 +155,7 @@ impl Captured {
         let mut bytes = vec![0; len];
         reader.read_exact(&mut bytes).await?;
         Ok(Self {
+            received_at: Instant::now(),
             path,
             authorization,
             body: facet_json::from_slice(&bytes)?,

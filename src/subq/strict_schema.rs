@@ -14,7 +14,7 @@ pub(super) fn number(value: &Value) -> Option<usize> {
 }
 
 /// # Errors
-/// Rejects unsupported date/time formats and open or partially required objects.
+/// Rejects non-object roots, unsupported date/time formats and open or partially required objects.
 pub fn assert_strict_schema(schema: &Value) -> Result<(), SubqError> {
     check(schema, "$")
 }
@@ -24,6 +24,9 @@ fn check(schema: &Value, path: &str) -> Result<(), SubqError> {
     let obj = schema
         .as_object()
         .ok_or_else(|| invalid("expected schema object"))?;
+    if path == "$" && obj.get("type").and_then(string) != Some("object") {
+        return Err(invalid("root schema must have type object"));
+    }
     if matches!(
         obj.get("format").and_then(string),
         Some("date-time" | "date" | "time")

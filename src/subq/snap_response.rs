@@ -1,4 +1,5 @@
 use super::SnapAnswer;
+use super::SnapQuestion;
 use super::SubqError;
 use super::parse_answer;
 use super::strict_schema::field;
@@ -37,19 +38,30 @@ impl SnapResponse {
         Ok((count("input_tokens")?, count("output_tokens")?))
     }
 
-    pub(super) fn add_batch<'a>(
+    pub(super) fn add_batch(
         &mut self,
         data: Value,
-        keys: impl Iterator<Item = &'a str>,
+        questions: &[(&str, &SnapQuestion)],
         input_tokens: usize,
         output_tokens: usize,
     ) -> Result<(), SubqError> {
         let answers = field(&data, "answers").and_then(Value::as_object);
-        for key in keys {
+        for &(key, question) in questions {
             let answer = answers.and_then(|a| a.get(key)).ok_or_else(|| {
                 SubqError::Parse(format!("Snap response missing answer for {key}"))
             })?;
-            self.answers.insert(key.to_owned(), parse_answer(answer)?);
+            let answer = parse_answer(answer)?;
+            if !matches!(
+                (question, &answer),
+                (SnapQuestion::Noul { .. }, SnapAnswer::Noul { .. })
+                    | (SnapQuestion::Choice { .. }, SnapAnswer::Choice { .. })
+                    | (SnapQuestion::Score { .. }, SnapAnswer::Score { .. })
+            ) {
+                return Err(SubqError::Parse(format!(
+                    "Snap returned wrong answer type for {key}"
+                )));
+            }
+            self.answers.insert(key.to_owned(), answer);
         }
         self.input_tokens = self
             .input_tokens

@@ -37,7 +37,7 @@ impl SnapQuestion {
     }
 
     /// # Errors
-    /// Rejects fewer than two distinct option keys.
+    /// Requires 2 to 2,500 distinct option keys.
     pub fn choice(
         instructions: impl Into<String>,
         options: BTreeMap<String, String>,
@@ -51,7 +51,7 @@ impl SnapQuestion {
     }
 
     /// # Errors
-    /// Rejects fewer than two ordered score levels.
+    /// Requires 2 to 10 ordered score levels.
     pub fn score(instructions: impl Into<String>, levels: Vec<String>) -> Result<Self, SubqError> {
         let question = Self::Score {
             instructions: instructions.into(),
@@ -63,12 +63,12 @@ impl SnapQuestion {
 
     pub(super) fn validate(&self) -> Result<(), SubqError> {
         match self {
-            Self::Choice { options, .. } if options.len() < 2 => Err(SubqError::Config(
-                "Snap choice questions need at least two options".into(),
-            )),
-            Self::Score { levels, .. } if levels.len() < 2 => Err(SubqError::Config(
-                "Snap score questions need at least two levels".into(),
-            )),
+            Self::Choice { options, .. } if !(2..=2_500).contains(&options.len()) => Err(
+                SubqError::Config("Snap choice questions need 2 to 2,500 options".into()),
+            ),
+            Self::Score { levels, .. } if !(2..=10).contains(&levels.len()) => Err(
+                SubqError::Config("Snap score questions need 2 to 10 levels".into()),
+            ),
             _ => Ok(()),
         }
     }
@@ -100,6 +100,27 @@ impl SnapQuestion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maximum_criteria_are_inclusive() -> Result<(), SubqError> {
+        let options = |count: usize| {
+            (0..count)
+                .map(|i| (i.to_string(), format!("option {i}")))
+                .collect()
+        };
+        SnapQuestion::choice("pick", options(2_500))?;
+        assert!(matches!(
+            SnapQuestion::choice("pick", options(2_501)),
+            Err(SubqError::Config(_))
+        ));
+        let levels = |count| (0..count).map(|i| format!("level {i}")).collect();
+        SnapQuestion::score("rate", levels(10))?;
+        assert!(matches!(
+            SnapQuestion::score("rate", levels(11)),
+            Err(SubqError::Config(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn minimum_criteria_and_wire_shapes() -> Result<(), SubqError> {

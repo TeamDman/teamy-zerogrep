@@ -6,6 +6,7 @@ use super::constants::RETRY_MAX_ATTEMPTS;
 use super::constants::RETRY_MAX_S;
 use super::constants::SAVANT_MODEL;
 use super::constants::SUBQ_BASE_URL;
+use crate::config::AppConfig;
 use crate::domain::ModelId;
 use std::time::Duration;
 
@@ -41,6 +42,8 @@ impl Default for SavantClientConfig {
 }
 impl SavantClientConfig {
     pub(super) fn validate(&mut self) -> Result<(), SubqError> {
+        AppConfig::validate_endpoint(&self.base_url)
+            .map_err(|e| SubqError::Config(e.to_string()))?;
         self.model = ModelId::new(&self.model)
             .map_err(|_error| SubqError::Config("Savant requires a pinned model".into()))?
             .as_str()

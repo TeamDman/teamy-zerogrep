@@ -9,7 +9,7 @@ use eyre::ensure;
 use std::fs;
 use std::io::ErrorKind;
 use std::io::Write;
-use std::net::Ipv6Addr;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -109,41 +109,34 @@ impl AppConfig {
         Ok(())
     }
 
-    fn validate_endpoint(url: &str) -> eyre::Result<()> {
-        let rest = url
-            .strip_prefix("https://")
-            .or_else(|| url.strip_prefix("http://"))
-            .ok_or_else(|| eyre::eyre!("endpoint must start with http:// or https://"))?;
+    pub(crate) fn validate_endpoint(url: &str) -> eyre::Result<()> {
         ensure!(
-            !url.chars().any(|c| c.is_whitespace() || c.is_control())
-                && !url.contains(['\\', '?', '#']),
+            !url.chars().any(|c| c.is_whitespace() || c.is_control()) && !url.contains('\\'),
             "invalid endpoint URL"
         );
-        let host = rest.split('/').next().unwrap_or_default();
-        let port = if let Some(ip) = host.strip_prefix('[') {
-            let (addr, suffix) = ip
-                .split_once(']')
-                .ok_or_else(|| eyre::eyre!("unterminated IPv6 host"))?;
-            addr.parse::<Ipv6Addr>().wrap_err("invalid IPv6 host")?;
-            suffix
-        } else {
-            let end = host.find(':').unwrap_or(host.len());
-            let (name, suffix) = host.split_at(end);
-            ensure!(
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
-                "endpoint requires a host without credentials"
-            );
-            suffix
-        };
-        if !port.is_empty() {
-            port.strip_prefix(':')
-                .ok_or_else(|| eyre::eyre!("invalid host suffix"))?
-                .parse::<u16>()
-                .wrap_err("invalid endpoint port")?;
-        }
+        let parsed = reqwest::Url::parse(url).wrap_err("invalid endpoint URL")?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| eyre::eyre!("endpoint requires a host"))?;
+        ensure!(
+            url.split_once("://")
+                .is_some_and(|(_, rest)| !rest.starts_with('/'))
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none(),
+            "endpoint must be a base URL without credentials, query or fragment"
+        );
+        // URL host strings retain the brackets around IPv6 literals.
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        ensure!(
+            parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback),
+            "endpoint requires HTTPS except for HTTP on localhost or a loopback IP"
+        );
         Ok(())
     }
 
@@ -190,6 +183,42 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoints_require_https_except_on_loopback() -> eyre::Result<()> {
+        let mut config = AppConfig::default();
+        for url in [
+            "https://api.subq.ai/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://127.42.0.2/v1",
+            "http://localhost:8080/v1",
+            "http://LOCALHOST/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            config.values.subq_base_url = url.into();
+            config.validate()?;
+        }
+        for url in [
+            "http://api.subq.ai/v1",
+            "http://10.0.0.5/v1",
+            "http://localhost.example/v1",
+            "http://[::2]/v1",
+            "ftp://localhost/v1",
+            "https://user:pass@api.subq.ai/v1",
+            "https://user@api.subq.ai/v1",
+            "https://api.subq.ai/v1?x=1",
+            "https://api.subq.ai/v1#fragment",
+            "https://api.subq.ai/v 1",
+            "https://api.subq.ai/v\u{7f}1",
+            "https://api.subq.ai\\v1",
+            "https:///v1",
+        ] {
+            config.values.subq_base_url = url.into();
+            let _ = config.validate().expect_err(url);
+        }
+        Ok(())
+    }
+
     #[test]
     fn isolated_replacement() -> eyre::Result<()> {
         let a = tempfile::tempdir()?;

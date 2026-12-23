@@ -76,6 +76,8 @@ pub(super) async fn run(
     .await?;
     let mut request = SavantRequest {
         response_format: Some(primitive.format()?),
+        stream: true,
+        deadline_s: Some(180.0),
         reasoning_effort: effort,
         tag: Some(primitive.name().into()),
         ..Default::default()
@@ -205,6 +207,9 @@ async fn focused(
             c,
         )
         .await?;
+    if scores.is_empty() && !usage.errors.is_empty() {
+        eyre::bail!("fallback Snap ranking failed: {}", usage.errors.join("; "));
+    }
     let budget = (runtime.max_context_tokens.get() as usize).min(1_200_000);
     let pack =
         spawn_blocking(move || FocusPack::with_budget(&view, &ranked(&scores), budget, 80)).await?;

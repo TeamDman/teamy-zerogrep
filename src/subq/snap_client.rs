@@ -13,6 +13,7 @@ use super::http;
 use super::snap_cost_usd;
 use super::strict_schema::field;
 use super::strict_schema::string;
+use crate::config::AppConfig;
 use crate::credentials::AuthSessionStore;
 use crate::domain::ModelId;
 use crate::session::Ledger;
@@ -23,6 +24,7 @@ use reqwest::Client;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use teamy_cancellation::CancellationScope;
 use tokio::sync::Semaphore;
@@ -36,20 +38,29 @@ pub struct SnapClient {
     model: String,
     auth: Arc<AuthSessionStore>,
     concurrency: Semaphore,
+    cooldown_until: Mutex<Option<Instant>>,
     retry_base: Duration,
 }
 
 impl SnapClient {
-    #[must_use]
-    pub fn new(http: Client, base_url: impl AsRef<str>, auth: Arc<AuthSessionStore>) -> Self {
-        Self {
+    /// # Errors
+    /// Rejects invalid endpoints and plaintext HTTP outside loopback.
+    pub fn new(
+        http: Client,
+        base_url: impl AsRef<str>,
+        auth: Arc<AuthSessionStore>,
+    ) -> Result<Self, SubqError> {
+        let base_url = base_url.as_ref();
+        AppConfig::validate_endpoint(base_url).map_err(|e| SubqError::Config(e.to_string()))?;
+        Ok(Self {
             http,
-            url: format!("{}{SNAP_PATH}", base_url.as_ref().trim_end_matches('/')),
+            url: format!("{}{SNAP_PATH}", base_url.trim_end_matches('/')),
             model: SNAP_MODEL.into(),
             auth,
             concurrency: Semaphore::new(SNAP_MAX_CONCURRENCY),
+            cooldown_until: Mutex::default(),
             retry_base: Duration::from_secs(1),
-        }
+        })
     }
 
     /// # Errors
@@ -76,7 +87,16 @@ impl SnapClient {
             .acquire()
             .await
             .map_err(|_closed| SubqError::Cancelled)?;
-        let response = http::post(&self.http, &self.url, &self.auth, payload, attempts).await?;
+        http::wait_for_cooldown(&self.cooldown_until).await;
+        let response = http::post(
+            &self.http,
+            &self.url,
+            &self.auth,
+            payload,
+            attempts,
+            &self.cooldown_until,
+        )
+        .await?;
         let bytes = response.bytes().await?;
         facet_json::from_slice(&bytes)
             .map_err(|_error| SubqError::Parse("invalid Snap response JSON".into()))
@@ -101,7 +121,8 @@ impl SnapClient {
             if error.is_non_retryable() || !retryable || attempts >= RETRY_MAX_ATTEMPTS {
                 return Err(error);
             }
-            let delay = backoff_delay(attempts - 1, self.retry_base.as_secs_f64(), 30.0, &mut rng);
+            let delay = backoff_delay(attempts - 1, self.retry_base.as_secs_f64(), 30.0, &mut rng)
+                .max(error.retry_after_s());
             tracing::debug!(attempts, delay, "retrying Snap batch");
             sleep(Duration::from_secs_f64(delay)).await;
         }
@@ -129,11 +150,17 @@ impl SnapClient {
             .require_api_key(AuthSessionStore::now_unix_ms())
             .await?;
         // Validate the whole request before sending a potentially billable first batch.
-        for question in questions.values() {
+        let mut all = Vec::with_capacity(questions.len());
+        for (key, question) in questions {
+            if key.is_empty() || key.chars().count() > 100 {
+                return Err(SubqError::Config(
+                    "Snap question keys must contain 1 to 100 characters".into(),
+                ));
+            }
             question.validate()?;
+            all.push((key.as_str(), question));
         }
         let start = Instant::now();
-        let all = questions.iter().collect::<Vec<_>>();
         for batch in all.chunks(SNAP_MAX_QUESTIONS) {
             cancellation.bail_if_cancelled()?;
             let chunk = batch
@@ -142,6 +169,7 @@ impl SnapClient {
                 .collect::<VObject>();
             let payload = value!({
                 "model": (&self.model),
+                "store": false,
                 "state": (state.clone()),
                 "questions": (chunk)
             });
@@ -171,12 +199,7 @@ impl SnapClient {
                     .await
                     .map_err(io::Error::other)?;
             }
-            result.add_batch(
-                data,
-                batch.iter().map(|(key, _)| key.as_str()),
-                input_tokens,
-                output_tokens,
-            )?;
+            result.add_batch(data, batch, input_tokens, output_tokens)?;
         }
         result.cost_usd = snap_cost_usd(result.input_tokens, result.output_tokens);
         result.latency_s = start.elapsed().as_secs_f64();

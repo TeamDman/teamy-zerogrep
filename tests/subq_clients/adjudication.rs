@@ -23,7 +23,7 @@ async fn router_ties_confidence_primitive_and_auth() -> eyre::Result<()> {
             Reply::json(200, r#"{"answers":{"route":{"choice":"savant_ram"},"primitive":{"choice":"git_archaeology"}}}"#),
         ]).await?;
         let auth = logged_in(&c).await?;
-        let client = SnapClient::new(Client::new(),&server.base_url,Arc::clone(&auth));
+        let client = SnapClient::new(Client::new(),&server.base_url,Arc::clone(&auth))?;
         let gate = Adjudicator::default();
         let query = || gate.route_query("where was this defined?", "summary", true, Some(&client), None, &c);
         let tie = query().await?;
@@ -60,7 +60,7 @@ async fn transient_failure_escalates_to_savant() -> eyre::Result<()> {
                     .collect(),
             )
             .await?;
-            let client = SnapClient::new(Client::new(), &server.base_url, logged_in(&c).await?)
+            let client = SnapClient::new(Client::new(), &server.base_url, logged_in(&c).await?)?
                 .with_retry_base(Duration::ZERO);
             let route = Adjudicator::default()
                 .route_query("explain this code", "", true, Some(&client), None, &c)
@@ -97,7 +97,7 @@ async fn adjudication_filters_scores_and_abstains() -> eyre::Result<()> {
             ])
             .await?;
             let auth = logged_in(&c).await?;
-            let client = SnapClient::new(Client::new(), &server.base_url, Arc::clone(&auth));
+            let client = SnapClient::new(Client::new(), &server.base_url, Arc::clone(&auth))?;
             let gate = Adjudicator::default();
             let outcome = gate
                 .adjudicate_findings(
@@ -148,6 +148,45 @@ async fn adjudication_filters_scores_and_abstains() -> eyre::Result<()> {
 }
 
 #[tokio::test]
+async fn malformed_decisions_cannot_bypass_adjudication() -> eyre::Result<()> {
+    CancellationToken::new()
+        .cancellable_scope(|c| async move {
+            let server = MockServer::start(vec![
+                Reply::json(
+                    200,
+                    r#"{"answers":{
+                    "rel_0":{"noul":0.9},"sufficient_evidence":{"noul":0.9}
+                }}"#,
+                ),
+                Reply::json(
+                    200,
+                    r#"{"answers":{
+                    "rel_0":{"choice":"yes"},"sup_0":{"noul":0.9},"sufficient_evidence":{"noul":0.9}
+                }}"#,
+                ),
+            ])
+            .await?;
+            let client = SnapClient::new(Client::new(), &server.base_url, logged_in(&c).await?)?;
+            for key in ["sup_0", "rel_0"] {
+                let outcome = Adjudicator::default()
+                    .adjudicate_findings(
+                        "task",
+                        vec![VerifiedFinding::default()],
+                        "surgical_brief",
+                        false,
+                        Some(&client),
+                        None,
+                        &c,
+                    )
+                    .await;
+                assert!(matches!(outcome, Err(SubqError::Parse(msg)) if msg.contains(key)));
+            }
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn adjudication_bounds_each_batch_and_checks_overflow() -> eyre::Result<()> {
     CancellationToken::new()
         .cancellable_scope(|c| async move {
@@ -164,7 +203,7 @@ async fn adjudication_bounds_each_batch_and_checks_overflow() -> eyre::Result<()
                 ))
             };
             let server = MockServer::start(vec![reply(0, 127)?, reply(127, 128)?]).await?;
-            let client = SnapClient::new(Client::new(), &server.base_url, logged_in(&c).await?);
+            let client = SnapClient::new(Client::new(), &server.base_url, logged_in(&c).await?)?;
             let outcome = Adjudicator::default()
                 .adjudicate_findings(
                     "task",
