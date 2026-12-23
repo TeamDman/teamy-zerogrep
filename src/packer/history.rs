@@ -16,6 +16,7 @@ use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::thread;
 use std::time::Duration;
 use teamy_cancellation::CancellationScope;
@@ -106,7 +107,7 @@ fn stream_show(
     let _listener = c.register_listener({
         let child = Arc::clone(&child);
         move |_| {
-            let mut child = child.lock().expect("git child mutex");
+            let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
             drop(child.stdin.take());
             if let Err(error) = child.kill() {
                 tracing::warn!(%error, "could not stop cancelled git show");
@@ -118,13 +119,17 @@ fn stream_show(
         let parsed = KeyDiff::read_stream(BufReader::new(stdout), exclude, cfg, c, diffs);
         if parsed.is_err()
             && !c.is_cancelled()
-            && let Err(error) = child.lock().expect("git child mutex").kill()
+            && let Err(error) = child.lock().unwrap_or_else(PoisonError::into_inner).kill()
         {
             tracing::warn!(%error, "could not stop git show after read failure");
         }
         // EOF can precede process exit. Keep the mutex available for cancellation until reaped.
         let status = loop {
-            if let Some(status) = child.lock().expect("git child mutex").try_wait()? {
+            if let Some(status) = child
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .try_wait()?
+            {
                 break status;
             }
             thread::sleep(Duration::from_millis(10));

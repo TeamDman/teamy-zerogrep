@@ -99,7 +99,7 @@ impl SnapClient {
         .await?;
         let bytes = response.bytes().await?;
         facet_json::from_slice(&bytes)
-            .map_err(|_error| SubqError::Parse("invalid Snap response JSON".into()))
+            .map_err(|error| SubqError::Parse(format!("invalid Snap response JSON: {error}")))
     }
 
     async fn post(&self, payload: &Value) -> Result<(Value, usize), SubqError> {

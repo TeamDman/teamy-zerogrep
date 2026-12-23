@@ -12,9 +12,15 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> eyre::Result<()> {
         drop(file);
         fs::rename(&temp, path)
     })();
-    if let Err(e) = result {
-        fs::remove_file(&temp)?;
-        return Err(e.into());
+    if let Err(error) = result {
+        if let Err(cleanup_error) = fs::remove_file(&temp) {
+            tracing::warn!(
+                %cleanup_error,
+                path = %temp.display(),
+                "temporary file cleanup failed after atomic write error"
+            );
+        }
+        return Err(error.into());
     }
     Ok(())
 }

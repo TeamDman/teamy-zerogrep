@@ -173,6 +173,11 @@ pub async fn ask(
                 ) {
                     return Err(error);
                 }
+                tracing::warn!(
+                    %error,
+                    route = %info.route,
+                    "Snap route failed; escalating to surgical_brief"
+                );
                 let _ = write!(info.reason, ". {} failed -> surgical_brief", info.route);
             }
         }

@@ -229,8 +229,13 @@ impl SessionStore {
             atomic_write(&base, body.as_bytes())?;
         }
         if let Err(error) = atomic_write(&dir.join("session.json"), json) {
-            if wrote_backup {
-                fs::rename(backup, base)?;
+            if wrote_backup && let Err(rollback_error) = fs::rename(&backup, &base) {
+                tracing::warn!(
+                    %rollback_error,
+                    backup = %backup.display(),
+                    base = %base.display(),
+                    "failed to restore previous snapshot after session.json write failure"
+                );
             }
             return Err(error);
         }

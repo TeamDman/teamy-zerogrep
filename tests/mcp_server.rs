@@ -16,6 +16,7 @@ use subq_call::loopback;
 use teamy_zerogrep::build_version_info::BuildVersionInfo;
 use teamy_zerogrep::credentials::AuthStatusReport;
 use teamy_zerogrep::domain::SnapshotSha256;
+use teamy_zerogrep::domain::TokenBudget;
 use teamy_zerogrep::operations::SessionReport;
 use teamy_zerogrep::session::SessionStatus;
 use tokio::io::AsyncReadExt;
@@ -80,7 +81,7 @@ fn check_tools(list: &Value) {
             let budget = &properties["max_tokens"];
             assert_eq!(string(budget, "type"), "integer");
             assert_eq!(field(budget, "minimum"), &value!(1));
-            assert_eq!(field(budget, "maximum"), &value!(3_350_000));
+            assert_eq!(field(budget, "maximum"), &value!(TokenBudget::MAX));
         }
         if name == "zerogrep_session_remove_root" {
             let description = string(tool, "description");
@@ -163,7 +164,7 @@ async fn null_tool_arguments_are_empty_and_bad_budgets_name_the_mcp_parameter() 
         assert!(facet_json::from_str::<AuthStatusReport>(&report)?.logged_in);
     }
     let docs = root(temp.path(), "docs", "README.md", "# Docs\n")?;
-    for tokens in [0, 3_350_001] {
+    for tokens in [0, TokenBudget::MAX + 1] {
         let args = value!({"session_id":"project","roots":[(docs.clone())],"max_tokens":(tokens)});
         let message = mcp.failed("zerogrep_session_create", args).await?;
         assert!(message.contains("max_tokens"), "{message}");

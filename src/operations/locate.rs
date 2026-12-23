@@ -209,6 +209,74 @@ async fn nominate(
     .await?
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cooperatively runs Snap lens judging and optional deep Savant read against shared inputs"
+)]
+async fn judge_and_deep_read(
+    sweeper: &SnapSweeper<'_>,
+    task: &str,
+    view: &RepoView,
+    ranking: &LocateRanking,
+    run_deep: bool,
+    effort: crate::domain::ReasoningEffort,
+    runtime: &SubqRuntime,
+    ledger: &Ledger,
+    c: &CancellationScope,
+) -> Result<
+    (
+        (BTreeMap<String, BTreeMap<String, f64>>, SweepUsage),
+        LocateRead,
+    ),
+    SubqError,
+> {
+    let (judge_token, judge) = c.cancellable_child_scope(async |scope| {
+        sweeper
+            .judge_lenses(
+                task,
+                view,
+                &ranking.order,
+                "locate:lenses",
+                Some(ledger),
+                &scope,
+            )
+            .await
+    });
+    let (deep_token, deep) = c.cancellable_child_scope(async |scope| {
+        if run_deep {
+            LocateRead::deep(
+                view,
+                task,
+                &ranking.focus_order(),
+                effort,
+                &runtime.savant,
+                ledger,
+                &scope,
+            )
+            .await
+        } else {
+            Ok::<_, SubqError>(LocateRead::default())
+        }
+    });
+    let (judge_result, deep_result) = tokio::join!(
+        async {
+            let result = judge.await;
+            if result.is_err() {
+                deep_token.request_cancel("locate lens judging failed");
+            }
+            result
+        },
+        async {
+            let result = deep.await;
+            if result.is_err() {
+                judge_token.request_cancel("locate deep read failed");
+            }
+            result
+        }
+    );
+    Ok((judge_result?, deep_result?))
+}
+
 /// Find files to edit using the current on-disk working trees.
 ///
 /// # Errors
@@ -244,31 +312,18 @@ pub async fn locate(
     if ranking.order.is_empty() {
         report.error = Some("The skeleton sweep returned no files.".into());
     } else {
-        let deep = async {
-            if request.deep && !request.precise {
-                LocateRead::deep(
-                    &view,
-                    task,
-                    &ranking.focus_order(),
-                    request.effort,
-                    &runtime.savant,
-                    &ledger,
-                    c,
-                )
-                .await
-            } else {
-                Ok::<_, SubqError>(LocateRead::default())
-            }
-        };
-        let judge = sweeper.judge_lenses(
+        let ((lenses, stats), mut read) = judge_and_deep_read(
+            &sweeper,
             task,
             &view,
-            &ranking.order,
-            "locate:lenses",
-            Some(&ledger),
+            &ranking,
+            request.deep && !request.precise,
+            request.effort,
+            runtime,
+            &ledger,
             c,
-        );
-        let ((lenses, stats), mut read) = tokio::try_join!(judge, deep)?;
+        )
+        .await?;
         report.snap.merge(stats);
         ranking.judge(lenses);
         report

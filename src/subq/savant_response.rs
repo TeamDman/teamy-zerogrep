@@ -111,7 +111,7 @@ impl SavantResponse {
         }
         if !data.is_empty() {
             let chunk = facet_json::from_slice(data)
-                .map_err(|_error| SubqError::Parse("invalid SSE event".into()))?;
+                .map_err(|error| SubqError::Parse(format!("invalid SSE event: {error}")))?;
             let made_progress = self.ingest(&chunk, n)?;
             return Ok((false, made_progress));
         }
@@ -128,7 +128,7 @@ impl SavantResponse {
         if !self.streamed {
             let bytes = response.bytes().await?;
             let data = facet_json::from_slice(&bytes)
-                .map_err(|_error| SubqError::Parse("invalid completion JSON".into()))?;
+                .map_err(|error| SubqError::Parse(format!("invalid completion JSON: {error}")))?;
             self.ingest(&data, request.n)?;
             return Ok(());
         }

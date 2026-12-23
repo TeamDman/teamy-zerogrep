@@ -756,3 +756,46 @@ fn refresh_preserves_an_unreadable_file_while_recording_other_changes() -> eyre:
         Ok(())
     })
 }
+
+#[test]
+fn pack_cli_accepts_savant_1_5_4m_budget_and_rejects_above_max() -> eyre::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    fs::write(repo.join("lib.rs"), "pub fn budget_ok() {}\n")?;
+
+    let ok = Command::new(env!("CARGO_BIN_EXE_teamy-zerogrep"))
+        .env("TEAMY_ZEROGREP_HOME_DIR", tmp.path().join("home"))
+        .env("TEAMY_ZEROGREP_CACHE_DIR", tmp.path().join("cache"))
+        .args([
+            "--output-format",
+            "json",
+            "pack",
+            "--root",
+            &repo.display().to_string(),
+            "--max-tokens",
+            &TokenBudget::MAX.to_string(),
+        ])
+        .output()?;
+    assert!(
+        ok.status.success(),
+        "pack with 4M budget failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let report: teamy_zerogrep::operations::PackReport = facet_json::from_slice(&ok.stdout)?;
+    assert_eq!(report.manifest.max_tokens, TokenBudget::MAX);
+
+    let too_large = Command::new(env!("CARGO_BIN_EXE_teamy-zerogrep"))
+        .env("TEAMY_ZEROGREP_HOME_DIR", tmp.path().join("home"))
+        .env("TEAMY_ZEROGREP_CACHE_DIR", tmp.path().join("cache"))
+        .args([
+            "pack",
+            "--root",
+            &repo.display().to_string(),
+            "--max-tokens",
+            &(TokenBudget::MAX + 1).to_string(),
+        ])
+        .output()?;
+    assert!(!too_large.status.success());
+    Ok(())
+}

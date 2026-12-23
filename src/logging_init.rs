@@ -4,6 +4,7 @@ use eyre::bail;
 use std::fs::OpenOptions;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::PoisonError;
 use teamy_cancellation::CancellationToken;
 use tracing::debug;
 use tracing_subscriber::EnvFilter;
@@ -96,7 +97,7 @@ pub fn init_logging(
         let file = Arc::new(Mutex::new(file));
         let json_writer = BoxMakeWriter::new(move || {
             file.lock()
-                .expect("failed to lock json log file")
+                .unwrap_or_else(PoisonError::into_inner)
                 .try_clone()
                 .expect("failed to clone json log file handle")
         });

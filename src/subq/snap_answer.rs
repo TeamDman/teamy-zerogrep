@@ -39,7 +39,7 @@ fn optional_field<T: Facet<'static> + Default>(
 ) -> Result<T, SubqError> {
     match object.get(name) {
         Some(value) if !value.is_null() => facet_value::from_value(value.clone())
-            .map_err(|_error| SubqError::Parse(format!("invalid Snap {name}"))),
+            .map_err(|error| SubqError::Parse(format!("invalid Snap {name}: {error}"))),
         _ => Ok(T::default()),
     }
 }

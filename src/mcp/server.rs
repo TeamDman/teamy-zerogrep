@@ -204,7 +204,21 @@ impl McpServer {
                 tokio::spawn(async move {
                     let result = match AssertUnwindSafe(operation).catch_unwind().await {
                         Ok(Ok(result)) => result,
-                        Ok(Err(_)) | Err(_) => Err(JsonRpcError::INTERNAL),
+                        Ok(Err(error)) => {
+                            tracing::debug!(%error, "MCP worker exited via cancellation scope");
+                            Err(JsonRpcError::INTERNAL)
+                        }
+                        Err(panic_payload) => {
+                            let message = panic_payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| {
+                                    panic_payload.downcast_ref::<String>().map(String::as_str)
+                                })
+                                .unwrap_or("non-string panic payload");
+                            tracing::error!(panic = message, "MCP worker panicked");
+                            Err(JsonRpcError::INTERNAL)
+                        }
                     };
                     // An I/O failure may have closed the connection already.
                     let _ = completed.send(JsonRpcResponse { id, result }).await;
@@ -258,7 +272,10 @@ impl McpServer {
             }
             return resources::read(state, uri, cancellation)
                 .await
-                .map_err(|_error| JsonRpcError::INTERNAL);
+                .map_err(|error| {
+                    tracing::warn!(%error, uri, "MCP resources/read failed");
+                    JsonRpcError::INTERNAL
+                });
         }
         let name = json_rpc::string(params, "name").ok_or(JsonRpcError::INVALID_PARAMS)?;
         let tool = tool_registry::lookup(name).map_err(|_error| JsonRpcError::INVALID_PARAMS)?;

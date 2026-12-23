@@ -323,8 +323,9 @@ impl SavantClient {
         ledger: Option<&Ledger>,
         c: &CancellationScope,
     ) -> Result<SavantResult, SubqError> {
-        let delay = Duration::try_from_secs_f64(hedge_after_s)
-            .map_err(|_error| SubqError::Config("invalid hedge delay".into()))?;
+        let delay = Duration::try_from_secs_f64(hedge_after_s).map_err(|error| {
+            SubqError::Config(format!("invalid hedge delay {hedge_after_s}: {error}"))
+        })?;
         request.stream = true;
         request.deadline_s.get_or_insert(110.);
         let started = Instant::now();

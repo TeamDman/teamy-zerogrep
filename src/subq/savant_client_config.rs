@@ -45,7 +45,7 @@ impl SavantClientConfig {
         AppConfig::validate_endpoint(&self.base_url)
             .map_err(|e| SubqError::Config(e.to_string()))?;
         self.model = ModelId::new(&self.model)
-            .map_err(|_error| SubqError::Config("Savant requires a pinned model".into()))?
+            .map_err(|error| SubqError::Config(format!("Savant requires a pinned model: {error}")))?
             .as_str()
             .into();
         for seconds in [

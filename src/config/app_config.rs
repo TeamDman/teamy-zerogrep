@@ -280,7 +280,12 @@ mod tests {
     fn invalid_limits_are_rejected_before_writing() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let home = AppHome(dir.path().into());
-        for (timeout, tpm, tokens) in [(0, 1, 1), (1, 0, 1), (1, 1, 0), (1, 1, 3_350_001)] {
+        for (timeout, tpm, tokens) in [
+            (0, 1, 1),
+            (1, 0, 1),
+            (1, 1, 0),
+            (1, 1, TokenBudget::MAX + 1),
+        ] {
             let mut cfg = AppConfig::default();
             cfg.values.request_timeout_secs = timeout;
             cfg.values.max_input_tpm = tpm;

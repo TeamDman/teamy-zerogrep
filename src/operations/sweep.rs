@@ -28,7 +28,6 @@ use std::time::Duration;
 use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 use tokio::task::spawn_blocking;
-use tokio::time::timeout;
 
 const CONFIRM_SYSTEM: &str = r#"You are ZeroGrep Confirm, the second stage of an exhaustive code audit.
 
@@ -71,14 +70,24 @@ async fn confirm_batch(
         ..SavantRequest::default()
     };
     let started = tokio::time::Instant::now();
-    for _ in 0..2 {
-        if let Ok(result) = timeout(
-            Duration::from_secs(300),
-            savant.complete(request.clone(), Some(ledger), c),
-        )
-        .await
-        {
-            return result;
+    for attempt in 1..=2 {
+        c.bail_if_cancelled()?;
+        let (attempt_token, fut) = c.cancellable_child_scope(async |scope| {
+            savant.complete(request.clone(), Some(ledger), &scope).await
+        });
+        tokio::pin!(fut);
+        tokio::select! {
+            biased;
+            result = &mut fut => return result,
+            () = tokio::time::sleep(Duration::from_secs(300)) => {
+                tracing::warn!(
+                    attempt,
+                    "Savant sweep confirmation exceeded 300s; cancelling attempt"
+                );
+                attempt_token.request_cancel("sweep confirmation timed out");
+                // Let `SavantClient::batch` settle its TPM reservation cleanly.
+                let _ = fut.await;
+            }
         }
     }
     Err(SubqError::Deadline {
@@ -102,8 +111,8 @@ fn apply_verdicts(
         .and_then(|v| v.as_object())
         .and_then(|o| o.get("verdicts"))
         .ok_or_else(invalid)?;
-    let verdicts: Vec<SweepVerdict> =
-        facet_value::from_value(rows.clone()).map_err(|_error| invalid())?;
+    let verdicts: Vec<SweepVerdict> = facet_value::from_value(rows.clone())
+        .map_err(|error| SubqError::Parse(format!("invalid confirmation verdicts: {error}")))?;
     for (i, candidate) in candidates.iter_mut().enumerate() {
         let id = format!("c{i}");
         if let Some(v) = verdicts.iter().find(|v| v.id == id) {

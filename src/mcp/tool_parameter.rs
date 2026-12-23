@@ -79,14 +79,14 @@ impl ToolParameter {
 #[test]
 fn max_tokens_accepts_only_integers_within_the_context_budget() {
     let budget = ToolParameter::named("max_tokens");
-    for valid in [value!(1), value!(3_350_000)] {
+    for valid in [value!(1), value!(3_350_000), value!(TokenBudget::MAX)] {
         assert!(budget.accepts(&valid));
     }
     for invalid in [
         value!(0),
         value!(-1),
         value!(1.5),
-        value!(3_350_001),
+        value!(TokenBudget::MAX + 1),
         value!("1"),
     ] {
         assert!(!budget.accepts(&invalid));
