@@ -1,10 +1,16 @@
 mod daemon_desktop_controller;
 mod daemon_tray;
+mod zerogrep_completed_query_details;
+mod zerogrep_completed_query_row;
 mod zerogrep_icon;
 mod zerogrep_route;
+mod zerogrep_session_row;
+mod zerogrep_session_row_details;
 mod zerogrep_shell_app;
 mod zerogrep_shell_views;
 mod zerogrep_ui_command;
+mod zerogrep_workspace_row;
+mod zerogrep_workspace_row_details;
 
 pub use daemon_desktop_controller::DaemonDesktopController;
 pub use daemon_tray::DaemonTray;

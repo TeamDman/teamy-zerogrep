@@ -56,9 +56,6 @@ pub struct ZeroGrepShellApp {
     snapshot: DaemonObservabilitySnapshot,
     last_activity_revision: u64,
     last_snapshot_at: Instant,
-    activity_filter: String,
-    session_search: String,
-    workspace_search: String,
     pending_actions: Vec<ZeroGrepViewAction>,
     window_placement: WindowPlacementTracker,
     #[cfg(windows)]
@@ -104,9 +101,6 @@ impl ZeroGrepShellApp {
             snapshot,
             last_activity_revision,
             last_snapshot_at: Instant::now(),
-            activity_filter: String::new(),
-            session_search: String::new(),
-            workspace_search: String::new(),
             pending_actions: Vec::new(),
             window_placement: WindowPlacementTracker::new(placement_path, MIN_WINDOW_INNER_SIZE),
             #[cfg(windows)]
@@ -441,20 +435,12 @@ impl PortalShellHost<ZeroGrepRoute> for ZeroGrepShellApp {
     ) {
         let action = match route {
             ZeroGrepRoute::Home => zerogrep_shell_views::show_home(ui, &self.snapshot),
-            ZeroGrepRoute::Activity => {
-                zerogrep_shell_views::show_activity(ui, &self.snapshot, &mut self.activity_filter)
-            }
-            ZeroGrepRoute::Sessions => {
-                zerogrep_shell_views::show_sessions(ui, &self.snapshot, &mut self.session_search)
-            }
+            ZeroGrepRoute::Activity => zerogrep_shell_views::show_activity(ui, &self.snapshot),
+            ZeroGrepRoute::Sessions => zerogrep_shell_views::show_sessions(ui, &self.snapshot),
             ZeroGrepRoute::Session(id) => {
                 zerogrep_shell_views::show_session_detail(ui, &self.snapshot, id)
             }
-            ZeroGrepRoute::Workspaces => zerogrep_shell_views::show_workspaces(
-                ui,
-                &self.snapshot,
-                &mut self.workspace_search,
-            ),
+            ZeroGrepRoute::Workspaces => zerogrep_shell_views::show_workspaces(ui, &self.snapshot),
         };
         if let Some(action) = action {
             self.pending_actions.push(action);
@@ -652,11 +638,23 @@ mod tests {
             after_cancel.contains("cancelled from daemon UI"),
             "{after_cancel}"
         );
+        assert!(after_cancel.contains("Group by · None"), "{after_cancel}");
+        assert!(after_cancel.contains("+ Add filter"), "{after_cancel}");
+        assert!(
+            after_cancel.contains("Showing 1 of 1 entries"),
+            "{after_cancel}"
+        );
 
-        // 3. Sessions + Omnibar resolution into Session detail
+        // 3. Sessions reflected table + Omnibar resolution into Session detail
         app.tabs_mut().navigate_current(ZeroGrepRoute::Sessions);
         let sessions_text = render_frame(&ctx, &mut app);
         assert!(sessions_text.contains("demo-session"), "{sessions_text}");
+        assert!(sessions_text.contains("Group by · None"), "{sessions_text}");
+        assert!(sessions_text.contains("+ Add filter"), "{sessions_text}");
+        assert!(
+            sessions_text.contains("Showing 1 of 1 entries"),
+            "{sessions_text}"
+        );
 
         assert_eq!(
             app.resolve_omnibar("demo-session"),
@@ -674,13 +672,15 @@ mod tests {
             "{detail_text}"
         );
 
-        // 4. Workspaces + split pane
+        // 4. Workspaces reflected table + split pane
         let pane = app.tabs().active_pane();
         app.tabs_mut()
             .open_in_split(ZeroGrepRoute::Workspaces, pane, PortalSplitSide::Right);
         let split_text = render_frame(&ctx, &mut app);
         assert!(split_text.contains("Workspaces"), "{split_text}");
         assert!(split_text.contains("demo-repo"), "{split_text}");
+        assert!(split_text.contains("Group by · None"), "{split_text}");
+        assert!(split_text.contains("+ Add filter"), "{split_text}");
         Ok(())
     }
 }

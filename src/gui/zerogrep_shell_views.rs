@@ -1,22 +1,33 @@
 use super::ZeroGrepRoute;
+use super::zerogrep_completed_query_details::ZeroGrepCompletedQueryDetails;
+use super::zerogrep_completed_query_row::ZeroGrepCompletedQueryRow;
+use super::zerogrep_icon::ZeroGrepIcon;
+use super::zerogrep_session_row::ZeroGrepSessionRow;
+use super::zerogrep_session_row_details::ZeroGrepSessionRowDetails;
+use super::zerogrep_workspace_row::ZeroGrepWorkspaceRow;
+use super::zerogrep_workspace_row_details::ZeroGrepWorkspaceRowDetails;
 use crate::daemon::DaemonActiveQuery;
 use crate::daemon::DaemonCompletedQuery;
 use crate::daemon::DaemonObservabilitySnapshot;
 use crate::daemon::DaemonSessionOverview;
+use cloud_terrastodon_ui_shell::reflected_table::ReflectedTable;
+use cloud_terrastodon_ui_shell::reflected_table_column::ReflectedTableColumn;
+use cloud_terrastodon_ui_shell::reflected_value::ReflectedValue;
 use cloud_terrastodon_ui_shell::shell_tab_open::ShellTabOpen;
 use eframe::egui::Align;
 use eframe::egui::Button;
 use eframe::egui::Color32;
 use eframe::egui::CornerRadius;
 use eframe::egui::Frame;
+use eframe::egui::Id;
 use eframe::egui::Layout;
 use eframe::egui::Margin;
 use eframe::egui::ProgressBar;
 use eframe::egui::RichText;
 use eframe::egui::ScrollArea;
 use eframe::egui::Stroke;
-use eframe::egui::TextEdit;
 use eframe::egui::Ui;
+use std::collections::HashMap;
 
 /// User interaction returned by a view body to the `ZeroGrepShellApp` host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,160 +191,168 @@ fn show_home_sessions_card(
     action
 }
 
-/// Render the `Activity` view showing live in-flight queries and recent completed/failed queries.
+/// Render the `Activity` view showing live in-flight queries and a reflected table of recent queries.
 pub fn show_activity(
     ui: &mut Ui,
     snapshot: &DaemonObservabilitySnapshot,
-    filter: &mut String,
 ) -> Option<ZeroGrepViewAction> {
     let mut action = None;
-    ScrollArea::vertical()
-        .id_salt("zerogrep-activity")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Activity");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Refresh").clicked() {
-                        action = Some(ZeroGrepViewAction::RefreshNow);
-                    }
-                });
-            });
-            ui.add(
-                TextEdit::singleline(filter)
-                    .desired_width(320.0)
-                    .hint_text("Filter by tool, session, model, or error…"),
-            );
-            ui.add_space(8.0);
-            let needle = filter.trim().to_ascii_lowercase();
+    ui.horizontal(|ui| {
+        ui.heading("Activity");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Refresh").clicked() {
+                action = Some(ZeroGrepViewAction::RefreshNow);
+            }
+        });
+    });
+    ui.add_space(6.0);
 
-            section_card(ui, |ui| {
-                ui.strong(format!(
-                    "In-flight queries ({})",
-                    snapshot.active_queries.len()
-                ));
-                ui.add_space(4.0);
-                let matching: Vec<_> = snapshot
-                    .active_queries
-                    .iter()
-                    .filter(|query| matches_active_filter(query, &needle))
-                    .collect();
-                if matching.is_empty() {
-                    ui.weak(if snapshot.active_queries.is_empty() {
-                        "No active queries running right now."
-                    } else {
-                        "No active queries match this filter."
-                    });
-                } else {
-                    for query in matching {
+    section_card(ui, |ui| {
+        ui.strong(format!(
+            "In-flight queries ({})",
+            snapshot.active_queries.len()
+        ));
+        ui.add_space(4.0);
+        if snapshot.active_queries.is_empty() {
+            ui.weak("No active queries running right now.");
+        } else {
+            ScrollArea::vertical()
+                .id_salt("zerogrep-active-queries")
+                .max_height(210.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for query in &snapshot.active_queries {
                         if let Some(next) = show_active_query_row(ui, query) {
                             action = Some(next);
                         }
                         ui.separator();
                     }
-                }
-            });
-            ui.add_space(10.0);
+                });
+        }
+    });
+    ui.add_space(10.0);
 
-            section_card(ui, |ui| {
-                ui.strong(format!(
-                    "Recent completed & failed queries ({})",
-                    snapshot.recent_queries.len()
-                ));
-                ui.add_space(4.0);
-                let matching: Vec<_> = snapshot
-                    .recent_queries
-                    .iter()
-                    .filter(|query| matches_completed_filter(query, &needle))
-                    .collect();
-                if matching.is_empty() {
-                    ui.weak(if snapshot.recent_queries.is_empty() {
-                        "No completed queries recorded during this daemon run yet."
-                    } else {
-                        "No recent queries match this filter."
-                    });
-                } else {
-                    for query in matching {
-                        if let Some(next) =
-                            show_completed_query_row(ui, query, snapshot.captured_at_unix_ms)
-                        {
-                            action = Some(next);
-                        }
-                        ui.separator();
-                    }
-                }
-            });
-        });
+    ui.strong(format!(
+        "Recent completed & failed queries ({})",
+        snapshot.recent_queries.len()
+    ));
+    ui.add_space(4.0);
+    if snapshot.recent_queries.is_empty() {
+        ui.weak("No completed queries recorded during this daemon run yet.");
+        return action;
+    }
+
+    let rows: Vec<ZeroGrepCompletedQueryRow> = snapshot
+        .recent_queries
+        .iter()
+        .map(|query| ZeroGrepCompletedQueryRow::from_completed(query, snapshot.captured_at_unix_ms))
+        .collect();
+    let columns = [
+        ReflectedTableColumn::new("Status", "status")
+            .with_width(96.0)
+            .groupable(),
+        ReflectedTableColumn::new("Operation", "operation")
+            .with_width(112.0)
+            .groupable(),
+        ReflectedTableColumn::new("Session", "session_id")
+            .with_width(136.0)
+            .groupable()
+            .with_navigation(open_completed_query_session),
+        ReflectedTableColumn::new("Duration (ms)", "duration_ms").with_width(104.0),
+        ReflectedTableColumn::new("Diagnostic", "diagnostic").with_width(220.0),
+        ReflectedTableColumn::new("Target", "target_summary").with_width(200.0),
+        ReflectedTableColumn::new("Model", "model")
+            .with_width(140.0)
+            .groupable(),
+        ReflectedTableColumn::new("Finished", "age").with_width(96.0),
+        ReflectedTableColumn::new("Prompt tok", "prompt_tokens").with_width(96.0),
+        ReflectedTableColumn::new("Cached tok", "cached_tokens").with_width(96.0),
+        ReflectedTableColumn::new("ID", "id").with_width(64.0),
+    ];
+    let mut details = ZeroGrepCompletedQueryDetails;
+    if let Some(open) = ReflectedTable::new("zerogrep-recent-queries", &columns)
+        .without_selection()
+        .with_result_count()
+        .with_search_hint("Search status, operation, session, model, target, or diagnostic")
+        .initially_sorted_by("id")
+        .initially_descending()
+        .show_explorable_with_details(
+            ui,
+            &rows,
+            |row| Id::new(("zerogrep-recent-query", row.id)),
+            &mut HashMap::new(),
+            |_| {},
+            &mut details,
+        )
+    {
+        action = Some(ZeroGrepViewAction::Open(open));
+    }
     action
 }
 
-/// Render the `Sessions` catalogue view.
+/// Render the `Sessions` catalogue view using the shared Facet-reflected table.
 pub fn show_sessions(
     ui: &mut Ui,
     snapshot: &DaemonObservabilitySnapshot,
-    search: &mut String,
 ) -> Option<ZeroGrepViewAction> {
     let mut action = None;
-    ScrollArea::vertical()
-        .id_salt("zerogrep-sessions")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Sessions");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Refresh").clicked() {
-                        action = Some(ZeroGrepViewAction::RefreshNow);
-                    }
-                });
-            });
-            ui.add(
-                TextEdit::singleline(search)
-                    .desired_width(320.0)
-                    .hint_text("Filter sessions by ID or root path…"),
-            );
-            ui.add_space(8.0);
-            let needle = search.trim().to_ascii_lowercase();
-            let matching: Vec<_> = snapshot
-                .sessions
-                .iter()
-                .filter(|session| {
-                    needle.is_empty()
-                        || session
-                            .session_id
-                            .as_str()
-                            .to_ascii_lowercase()
-                            .contains(&needle)
-                        || session.roots.iter().any(|root| {
-                            root.alias.to_ascii_lowercase().contains(&needle)
-                                || root
-                                    .path
-                                    .to_string_lossy()
-                                    .to_ascii_lowercase()
-                                    .contains(&needle)
-                        })
-                })
-                .collect();
-            if matching.is_empty() {
-                section_card(ui, |ui| {
-                    ui.weak(if snapshot.sessions.is_empty() {
-                        "No persisted Repo-RAM sessions found in this cache directory."
-                    } else {
-                        "No sessions match this filter."
-                    });
-                });
-            } else {
-                for session in matching {
-                    section_card(ui, |ui| {
-                        if let Some(next) =
-                            show_session_row(ui, session, snapshot.captured_at_unix_ms)
-                        {
-                            action = Some(next);
-                        }
-                    });
-                    ui.add_space(8.0);
-                }
+    ui.horizontal(|ui| {
+        ui.heading("Sessions");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Refresh").clicked() {
+                action = Some(ZeroGrepViewAction::RefreshNow);
             }
         });
+    });
+    ui.add_space(6.0);
+    if snapshot.sessions.is_empty() {
+        section_card(ui, |ui| {
+            ui.weak("No persisted Repo-RAM sessions found in this cache directory.");
+        });
+        return action;
+    }
+
+    let rows: Vec<ZeroGrepSessionRow> = snapshot
+        .sessions
+        .iter()
+        .map(|session| ZeroGrepSessionRow::from_overview(session, snapshot.captured_at_unix_ms))
+        .collect();
+    let columns = [
+        ReflectedTableColumn::new("Session", "session_id")
+            .with_width(190.0)
+            .with_shell_icon(|_, _| Some(ZeroGrepIcon::Session.into_shell_icon()))
+            .with_navigation(open_session_row),
+        ReflectedTableColumn::new("Cache", "cache_state")
+            .with_width(96.0)
+            .groupable(),
+        ReflectedTableColumn::new("Health", "health")
+            .with_width(136.0)
+            .groupable(),
+        ReflectedTableColumn::new("Roots", "roots").with_width(200.0),
+        ReflectedTableColumn::new("Base tok", "base_tokens").with_width(104.0),
+        ReflectedTableColumn::new("Delta tok", "delta_tokens").with_width(104.0),
+        ReflectedTableColumn::new("Active", "active_queries").with_width(84.0),
+        ReflectedTableColumn::new("Calls", "calls").with_width(84.0),
+        ReflectedTableColumn::new("Est cost", "cost_usd").with_width(96.0),
+        ReflectedTableColumn::new("Last used", "last_used").with_width(116.0),
+    ];
+    let mut details = ZeroGrepSessionRowDetails::new(&snapshot.sessions);
+    if let Some(open) = ReflectedTable::new("zerogrep-sessions", &columns)
+        .without_selection()
+        .with_result_count()
+        .with_search_hint("Search sessions, cache state, health, or roots")
+        .initially_sorted_by("session_id")
+        .show_explorable_with_details(
+            ui,
+            &rows,
+            |row| Id::new(("zerogrep-session", &row.session_id)),
+            &mut HashMap::new(),
+            |_| {},
+            &mut details,
+        )
+    {
+        action = Some(ZeroGrepViewAction::Open(open));
+    }
     action
 }
 
@@ -538,89 +557,84 @@ fn show_session_activity_card(
 pub fn show_workspaces(
     ui: &mut Ui,
     snapshot: &DaemonObservabilitySnapshot,
-    search: &mut String,
 ) -> Option<ZeroGrepViewAction> {
     let mut action = None;
-    ScrollArea::vertical()
-        .id_salt("zerogrep-workspaces")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Workspaces");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Refresh").clicked() {
-                        action = Some(ZeroGrepViewAction::RefreshNow);
-                    }
-                });
-            });
-            ui.add(
-                TextEdit::singleline(search)
-                    .desired_width(320.0)
-                    .hint_text("Filter workspace paths, aliases, or sessions…"),
-            );
-            ui.add_space(8.0);
-            let needle = search.trim().to_ascii_lowercase();
-            let matching: Vec<_> = snapshot
-                .workspaces
-                .iter()
-                .filter(|ws| {
-                    needle.is_empty()
-                        || ws
-                            .path
-                            .to_string_lossy()
-                            .to_ascii_lowercase()
-                            .contains(&needle)
-                        || ws
-                            .aliases
-                            .iter()
-                            .any(|alias| alias.to_ascii_lowercase().contains(&needle))
-                        || ws
-                            .session_ids
-                            .iter()
-                            .any(|id| id.as_str().to_ascii_lowercase().contains(&needle))
-                })
-                .collect();
-            if matching.is_empty() {
-                section_card(ui, |ui| {
-                    ui.weak(if snapshot.workspaces.is_empty() {
-                        "No workspace roots indexed in any persisted session yet."
-                    } else {
-                        "No workspaces match this filter."
-                    });
-                });
-            } else {
-                for ws in matching {
-                    section_card(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(ws.aliases.join(", "));
-                            ui.monospace(ws.path.display().to_string());
-                            if !ws.exists_on_disk {
-                                ui.colored_label(ui.visuals().error_fg_color, "missing on disk");
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.weak(format!(
-                                "Sessions ({}) · combined base {} tok:",
-                                ws.session_ids.len(),
-                                format_tokens(ws.total_base_tokens as u64),
-                            ));
-                            for session_id in &ws.session_ids {
-                                let link = ui.link(session_id.as_str());
-                                if let Some(open) =
-                                    ShellTabOpen::from_navigation_response(&link, || {
-                                        ZeroGrepRoute::Session(session_id.as_str().to_owned())
-                                    })
-                                {
-                                    action = Some(ZeroGrepViewAction::Open(open));
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                }
+    ui.horizontal(|ui| {
+        ui.heading("Workspaces");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Refresh").clicked() {
+                action = Some(ZeroGrepViewAction::RefreshNow);
             }
         });
+    });
+    ui.add_space(6.0);
+    if snapshot.workspaces.is_empty() {
+        section_card(ui, |ui| {
+            ui.weak("No workspace roots indexed in any persisted session yet.");
+        });
+        return action;
+    }
+
+    let rows: Vec<ZeroGrepWorkspaceRow> = snapshot
+        .workspaces
+        .iter()
+        .map(ZeroGrepWorkspaceRow::from_summary)
+        .collect();
+    let columns = [
+        ReflectedTableColumn::new("Aliases", "aliases")
+            .with_width(120.0)
+            .with_shell_icon(|_, _| Some(ZeroGrepIcon::Workspaces.into_shell_icon())),
+        ReflectedTableColumn::new("Path", "path").with_width(280.0),
+        ReflectedTableColumn::new("Status", "disk_status")
+            .with_width(96.0)
+            .groupable(),
+        ReflectedTableColumn::new("Sessions", "sessions")
+            .with_width(170.0)
+            .with_navigation(open_workspace_primary_session),
+        ReflectedTableColumn::new("Session count", "session_count").with_width(108.0),
+        ReflectedTableColumn::new("Base tok", "total_base_tokens").with_width(104.0),
+    ];
+    let mut details = ZeroGrepWorkspaceRowDetails::new(&snapshot.workspaces);
+    if let Some(open) = ReflectedTable::new("zerogrep-workspaces", &columns)
+        .without_selection()
+        .with_result_count()
+        .with_search_hint("Search aliases, paths, disk status, or sessions")
+        .initially_sorted_by("aliases")
+        .show_explorable_with_details(
+            ui,
+            &rows,
+            |row| Id::new(("zerogrep-workspace", &row.path)),
+            &mut HashMap::new(),
+            |_| {},
+            &mut details,
+        )
+    {
+        action = Some(ZeroGrepViewAction::Open(open));
+    }
     action
+}
+
+fn open_session_row(row: ReflectedValue<'_>) -> Option<ShellTabOpen<ZeroGrepRoute>> {
+    let entry = row.get::<ZeroGrepSessionRow>()?;
+    Some(ShellTabOpen::Current(ZeroGrepRoute::Session(
+        entry.session_id.clone(),
+    )))
+}
+
+fn open_completed_query_session(row: ReflectedValue<'_>) -> Option<ShellTabOpen<ZeroGrepRoute>> {
+    let entry = row.get::<ZeroGrepCompletedQueryRow>()?;
+    let session_id = entry.session_id.as_ref()?;
+    Some(ShellTabOpen::Current(ZeroGrepRoute::Session(
+        session_id.clone(),
+    )))
+}
+
+fn open_workspace_primary_session(row: ReflectedValue<'_>) -> Option<ShellTabOpen<ZeroGrepRoute>> {
+    let entry = row.get::<ZeroGrepWorkspaceRow>()?;
+    let session_id = entry.primary_session_id.as_ref()?;
+    Some(ShellTabOpen::Current(ZeroGrepRoute::Session(
+        session_id.clone(),
+    )))
 }
 
 fn show_active_query_row(ui: &mut Ui, query: &DaemonActiveQuery) -> Option<ZeroGrepViewAction> {
@@ -834,39 +848,6 @@ fn status_ok_color(ui: &Ui) -> Color32 {
     }
 }
 
-fn matches_active_filter(query: &DaemonActiveQuery, needle: &str) -> bool {
-    needle.is_empty()
-        || query.operation.to_ascii_lowercase().contains(needle)
-        || query.phase.to_ascii_lowercase().contains(needle)
-        || query.target_summary.to_ascii_lowercase().contains(needle)
-        || query
-            .session_id
-            .as_ref()
-            .is_some_and(|id| id.as_str().to_ascii_lowercase().contains(needle))
-        || query
-            .model
-            .as_deref()
-            .is_some_and(|m| m.to_ascii_lowercase().contains(needle))
-}
-
-fn matches_completed_filter(query: &DaemonCompletedQuery, needle: &str) -> bool {
-    needle.is_empty()
-        || query.operation.to_ascii_lowercase().contains(needle)
-        || query.target_summary.to_ascii_lowercase().contains(needle)
-        || query
-            .session_id
-            .as_ref()
-            .is_some_and(|id| id.as_str().to_ascii_lowercase().contains(needle))
-        || query
-            .model
-            .as_deref()
-            .is_some_and(|m| m.to_ascii_lowercase().contains(needle))
-        || query
-            .diagnostic
-            .as_deref()
-            .is_some_and(|d| d.to_ascii_lowercase().contains(needle))
-}
-
 /// Format an elapsed duration compactly (`420ms`, `12.4s`, `3m 18s`).
 #[must_use]
 pub fn format_duration_ms(ms: u64) -> String {
@@ -892,7 +873,7 @@ pub fn format_duration_ms(ms: u64) -> String {
     }
 }
 
-fn format_age_ms(age_ms: u64) -> String {
+pub(super) fn format_age_ms(age_ms: u64) -> String {
     if age_ms < 5_000 {
         "just now".to_owned()
     } else {
@@ -900,7 +881,7 @@ fn format_age_ms(age_ms: u64) -> String {
     }
 }
 
-fn format_tokens(count: u64) -> String {
+pub(super) fn format_tokens(count: u64) -> String {
     if count >= 1_000_000 {
         #[expect(
             clippy::cast_precision_loss,
