@@ -29,8 +29,8 @@ impl<'a> ZeroGrepSessionRowDetails<'a> {
     }
 }
 
-impl<'row> ReflectedTableRowDetails<'row, ShellTabOpen<ZeroGrepRoute>>
-    for ZeroGrepSessionRowDetails<'_>
+impl<'a: 'row, 'row> ReflectedTableRowDetails<'row, ShellTabOpen<ZeroGrepRoute>>
+    for ZeroGrepSessionRowDetails<'a>
 {
     fn height(&self, row: ReflectedValue<'row>) -> f32 {
         let root_lines = self
@@ -38,6 +38,12 @@ impl<'row> ReflectedTableRowDetails<'row, ShellTabOpen<ZeroGrepRoute>>
             .map_or(0usize, |session| session.roots.len().min(6));
         let root_lines = u16::try_from(root_lines).unwrap_or(6);
         (92.0 + f32::from(root_lines) * 20.0).clamp(112.0, 220.0)
+    }
+
+    fn inspectable_value(&self, row: ReflectedValue<'row>) -> Option<ReflectedValue<'row>> {
+        self.find_session(row)
+            .map(ReflectedValue::new)
+            .or(Some(row))
     }
 
     fn show(

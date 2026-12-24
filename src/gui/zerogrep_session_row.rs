@@ -1,5 +1,6 @@
-use super::zerogrep_shell_views::format_age_ms;
 use crate::daemon::DaemonSessionOverview;
+use chrono::DateTime;
+use chrono::Utc;
 use facet::Facet;
 
 /// Flattened, Facet-reflected table row for the `Sessions` inventory view.
@@ -16,12 +17,12 @@ pub struct ZeroGrepSessionRow {
     pub active_queries: usize,
     pub calls: usize,
     pub cost_usd: String,
-    pub last_used: String,
+    pub last_used_at: Option<DateTime<Utc>>,
 }
 
 impl ZeroGrepSessionRow {
     #[must_use]
-    pub fn from_overview(session: &DaemonSessionOverview, captured_at_unix_ms: u64) -> Self {
+    pub fn from_overview(session: &DaemonSessionOverview) -> Self {
         let cache_state = if session.warmed {
             "Warm".to_owned()
         } else {
@@ -44,10 +45,10 @@ impl ZeroGrepSessionRow {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let last_used = session.last_used_unix_ms.map_or_else(
-            || "Never".to_owned(),
-            |last| format_age_ms(captured_at_unix_ms.saturating_sub(last)),
-        );
+        let last_used_at = session
+            .last_used_unix_ms
+            .and_then(|unix_ms| i64::try_from(unix_ms).ok())
+            .and_then(DateTime::from_timestamp_millis);
         Self {
             session_id: session.session_id.as_str().to_owned(),
             cache_state,
@@ -60,7 +61,7 @@ impl ZeroGrepSessionRow {
             active_queries: session.active_query_count,
             calls: session.calls,
             cost_usd: format!("${:.4}", session.cost_usd),
-            last_used,
+            last_used_at,
         }
     }
 }

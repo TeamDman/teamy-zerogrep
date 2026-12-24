@@ -359,8 +359,7 @@ impl PortalShellHost<ZeroGrepRoute> for ZeroGrepShellApp {
                 ZeroGrepIcon::Home.into_shell_icon(),
                 ZeroGrepRoute::Home,
                 matches!(active, Some(ZeroGrepRoute::Home)),
-            )
-            .pinned_position(),
+            ),
             ShellNavItem::new(
                 "activity",
                 activity_label,
@@ -639,11 +638,30 @@ mod tests {
             "{after_cancel}"
         );
         assert!(after_cancel.contains("Group by · None"), "{after_cancel}");
+        assert!(after_cancel.contains("Columns"), "{after_cancel}");
+        assert!(after_cancel.contains("Timestamp"), "{after_cancel}");
         assert!(after_cancel.contains("+ Add filter"), "{after_cancel}");
         assert!(
             after_cancel.contains("Showing 1 of 1 entries"),
             "{after_cancel}"
         );
+
+        // Verify Home is at the top of Main Nav and reorderable (no fixed-bottom separator).
+        let first_nav = app
+            .main_nav_items(
+                &eframe::egui::Ui::new(
+                    ctx.clone(),
+                    eframe::egui::Id::new("nav-check"),
+                    eframe::egui::UiBuilder::new(),
+                ),
+                PortalWindowId::ROOT,
+                app.tabs().active_pane(),
+            )
+            .into_iter()
+            .next()
+            .expect("main nav should have items");
+        assert_eq!(first_nav.key, "home");
+        assert!(first_nav.reorderable);
 
         // 3. Sessions reflected table + Omnibar resolution into Session detail
         app.tabs_mut().navigate_current(ZeroGrepRoute::Sessions);

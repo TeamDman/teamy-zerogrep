@@ -19,11 +19,20 @@ impl<'a> ZeroGrepWorkspaceRowDetails<'a> {
     }
 }
 
-impl<'row> ReflectedTableRowDetails<'row, ShellTabOpen<ZeroGrepRoute>>
-    for ZeroGrepWorkspaceRowDetails<'_>
+impl<'a: 'row, 'row> ReflectedTableRowDetails<'row, ShellTabOpen<ZeroGrepRoute>>
+    for ZeroGrepWorkspaceRowDetails<'a>
 {
     fn height(&self, _row: ReflectedValue<'row>) -> f32 {
         68.0
+    }
+
+    fn inspectable_value(&self, row: ReflectedValue<'row>) -> Option<ReflectedValue<'row>> {
+        let entry = row.get::<ZeroGrepWorkspaceRow>()?;
+        self.workspaces
+            .iter()
+            .find(|workspace| workspace.path == entry.path)
+            .map(ReflectedValue::new)
+            .or(Some(row))
     }
 
     fn show(

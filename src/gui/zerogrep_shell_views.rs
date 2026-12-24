@@ -13,6 +13,7 @@ use crate::daemon::DaemonSessionOverview;
 use cloud_terrastodon_ui_shell::reflected_table::ReflectedTable;
 use cloud_terrastodon_ui_shell::reflected_table_column::ReflectedTableColumn;
 use cloud_terrastodon_ui_shell::reflected_value::ReflectedValue;
+use cloud_terrastodon_ui_shell::reflected_value_presentation::ReflectedValuePresentation;
 use cloud_terrastodon_ui_shell::shell_tab_open::ShellTabOpen;
 use eframe::egui::Align;
 use eframe::egui::Button;
@@ -245,31 +246,10 @@ pub fn show_activity(
     let rows: Vec<ZeroGrepCompletedQueryRow> = snapshot
         .recent_queries
         .iter()
-        .map(|query| ZeroGrepCompletedQueryRow::from_completed(query, snapshot.captured_at_unix_ms))
+        .map(ZeroGrepCompletedQueryRow::from_completed)
         .collect();
-    let columns = [
-        ReflectedTableColumn::new("Status", "status")
-            .with_width(96.0)
-            .groupable(),
-        ReflectedTableColumn::new("Operation", "operation")
-            .with_width(112.0)
-            .groupable(),
-        ReflectedTableColumn::new("Session", "session_id")
-            .with_width(136.0)
-            .groupable()
-            .with_navigation(open_completed_query_session),
-        ReflectedTableColumn::new("Duration (ms)", "duration_ms").with_width(104.0),
-        ReflectedTableColumn::new("Diagnostic", "diagnostic").with_width(220.0),
-        ReflectedTableColumn::new("Target", "target_summary").with_width(200.0),
-        ReflectedTableColumn::new("Model", "model")
-            .with_width(140.0)
-            .groupable(),
-        ReflectedTableColumn::new("Finished", "age").with_width(96.0),
-        ReflectedTableColumn::new("Prompt tok", "prompt_tokens").with_width(96.0),
-        ReflectedTableColumn::new("Cached tok", "cached_tokens").with_width(96.0),
-        ReflectedTableColumn::new("ID", "id").with_width(64.0),
-    ];
-    let mut details = ZeroGrepCompletedQueryDetails;
+    let columns = recent_query_columns();
+    let mut details = ZeroGrepCompletedQueryDetails::new(&snapshot.recent_queries);
     if let Some(open) = ReflectedTable::new("zerogrep-recent-queries", &columns)
         .without_selection()
         .with_result_count()
@@ -288,6 +268,45 @@ pub fn show_activity(
         action = Some(ZeroGrepViewAction::Open(open));
     }
     action
+}
+
+fn recent_query_columns() -> [ReflectedTableColumn<ShellTabOpen<ZeroGrepRoute>>; 14] {
+    [
+        ReflectedTableColumn::new("Status", "status")
+            .with_width(96.0)
+            .groupable(),
+        ReflectedTableColumn::new("Finished", "finished_at")
+            .with_key("finished_delta")
+            .with_width(96.0)
+            .with_presentation(ReflectedValuePresentation::RelativeTime),
+        ReflectedTableColumn::new("Timestamp", "finished_at")
+            .with_key("finished_at")
+            .with_width(156.0)
+            .with_presentation(ReflectedValuePresentation::LocalDateTime),
+        ReflectedTableColumn::new("Operation", "operation")
+            .with_width(112.0)
+            .groupable(),
+        ReflectedTableColumn::new("Session", "session_id")
+            .with_width(136.0)
+            .groupable()
+            .with_navigation(open_completed_query_session),
+        ReflectedTableColumn::new("Duration (ms)", "duration_ms").with_width(104.0),
+        ReflectedTableColumn::new("Diagnostic", "diagnostic").with_width(220.0),
+        ReflectedTableColumn::new("Target", "target_summary").with_width(200.0),
+        ReflectedTableColumn::new("Model", "model")
+            .with_width(140.0)
+            .groupable(),
+        ReflectedTableColumn::new("Started", "started_at")
+            .with_width(156.0)
+            .with_presentation(ReflectedValuePresentation::LocalDateTime)
+            .hidden_by_default(),
+        ReflectedTableColumn::new("Prompt tok", "prompt_tokens").with_width(96.0),
+        ReflectedTableColumn::new("Cached tok", "cached_tokens").with_width(96.0),
+        ReflectedTableColumn::new("Completion tok", "completion_tokens")
+            .with_width(104.0)
+            .hidden_by_default(),
+        ReflectedTableColumn::new("ID", "id").with_width(64.0),
+    ]
 }
 
 /// Render the `Sessions` catalogue view using the shared Facet-reflected table.
@@ -315,7 +334,7 @@ pub fn show_sessions(
     let rows: Vec<ZeroGrepSessionRow> = snapshot
         .sessions
         .iter()
-        .map(|session| ZeroGrepSessionRow::from_overview(session, snapshot.captured_at_unix_ms))
+        .map(ZeroGrepSessionRow::from_overview)
         .collect();
     let columns = [
         ReflectedTableColumn::new("Session", "session_id")
@@ -334,7 +353,15 @@ pub fn show_sessions(
         ReflectedTableColumn::new("Active", "active_queries").with_width(84.0),
         ReflectedTableColumn::new("Calls", "calls").with_width(84.0),
         ReflectedTableColumn::new("Est cost", "cost_usd").with_width(96.0),
-        ReflectedTableColumn::new("Last used", "last_used").with_width(116.0),
+        ReflectedTableColumn::new("Last used", "last_used_at")
+            .with_key("last_used_delta")
+            .with_width(116.0)
+            .with_presentation(ReflectedValuePresentation::RelativeTime),
+        ReflectedTableColumn::new("Last used at", "last_used_at")
+            .with_key("last_used_at")
+            .with_width(156.0)
+            .with_presentation(ReflectedValuePresentation::LocalDateTime)
+            .hidden_by_default(),
     ];
     let mut details = ZeroGrepSessionRowDetails::new(&snapshot.sessions);
     if let Some(open) = ReflectedTable::new("zerogrep-sessions", &columns)

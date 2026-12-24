@@ -6,6 +6,10 @@ use eframe::egui::Rect;
 use eframe::egui::Stroke;
 use eframe::egui::StrokeKind;
 use eframe::egui::pos2;
+#[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::HICON;
+#[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX;
 
 /// Vector icon constructors rendered via `cloud_terrastodon_ui_shell::ShellIcon::Vector`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,27 +100,71 @@ fn paint_workspaces(painter: &Painter, rect: Rect, color: Color32) {
     }
 }
 
-/// Apply the executable's embedded `main_icon` resource to the native `eframe` window on Windows.
+/// Load the executable's shared `main_icon` PE resource at exact Win32 system metrics.
+///
+/// The returned `HICON` uses `LR_SHARED` and remains owned by Windows for the module lifetime;
+/// callers must not pass it to `DestroyIcon`.
+///
+/// # Errors
+/// Returns an error if the current module handle or embedded `main_icon` resource cannot be loaded.
+#[cfg(windows)]
+pub fn load_embedded_icon_metric(
+    width_metric: SYSTEM_METRICS_INDEX,
+    height_metric: SYSTEM_METRICS_INDEX,
+) -> eyre::Result<HICON> {
+    use eyre::WrapErr;
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
+    use windows::Win32::UI::WindowsAndMessaging::IMAGE_ICON;
+    use windows::Win32::UI::WindowsAndMessaging::LR_SHARED;
+    use windows::Win32::UI::WindowsAndMessaging::LoadImageW;
+    use windows::core::w;
+
+    // SAFETY: Null module handle queries the current process image handle.
+    let module = unsafe { GetModuleHandleW(None) }
+        .wrap_err("querying module handle for embedded main_icon")?;
+    // SAFETY: `GetSystemMetrics` reads immutable Win32 icon dimensions.
+    let width = unsafe { GetSystemMetrics(width_metric) };
+    // SAFETY: `GetSystemMetrics` reads immutable Win32 icon dimensions.
+    let height = unsafe { GetSystemMetrics(height_metric) };
+    // SAFETY: Loads the shared `main_icon` resource declared in `resources/app.rc` at exact metrics.
+    let handle = unsafe {
+        LoadImageW(
+            Some(HINSTANCE(module.0)),
+            w!("main_icon"),
+            IMAGE_ICON,
+            width,
+            height,
+            LR_SHARED,
+        )
+    }
+    .wrap_err("loading embedded main_icon resource")?;
+    Ok(HICON(handle.0))
+}
+
+/// Apply the executable's embedded `main_icon` resource to both `ICON_BIG` and `ICON_SMALL`
+/// on the native `eframe` window on Windows.
+///
+/// # Errors
+/// Returns an error if the Win32 window handle or embedded icon resource cannot be loaded.
 #[cfg(windows)]
 pub fn apply_embedded_window_icon(cc: &eframe::CreationContext<'_>) -> eyre::Result<()> {
     use eyre::WrapErr;
     use raw_window_handle::HasWindowHandle;
     use raw_window_handle::RawWindowHandle;
     use std::ffi::c_void;
-    use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::Foundation::WPARAM;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::ICON_BIG;
     use windows::Win32::UI::WindowsAndMessaging::ICON_SMALL;
-    use windows::Win32::UI::WindowsAndMessaging::IMAGE_ICON;
-    use windows::Win32::UI::WindowsAndMessaging::LR_DEFAULTSIZE;
-    use windows::Win32::UI::WindowsAndMessaging::LR_SHARED;
-    use windows::Win32::UI::WindowsAndMessaging::LoadImageW;
+    use windows::Win32::UI::WindowsAndMessaging::SM_CXICON;
+    use windows::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
+    use windows::Win32::UI::WindowsAndMessaging::SM_CYICON;
+    use windows::Win32::UI::WindowsAndMessaging::SM_CYSMICON;
     use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
     use windows::Win32::UI::WindowsAndMessaging::WM_SETICON;
-    use windows::core::w;
 
     let window = cc
         .window_handle()
@@ -126,37 +174,25 @@ pub fn apply_embedded_window_icon(cc: &eframe::CreationContext<'_>) -> eyre::Res
     };
     let hwnd = HWND(window.hwnd.get() as *mut c_void);
 
-    // SAFETY: Null module handle queries the current process image handle.
-    let module = unsafe { GetModuleHandleW(None) }
-        .wrap_err("querying module handle for embedded main_icon")?;
-    // SAFETY: Loads the shared `main_icon` resource declared in `resources/app.rc`.
-    let icon = unsafe {
-        LoadImageW(
-            Some(HINSTANCE(module.0)),
-            w!("main_icon"),
-            IMAGE_ICON,
-            0,
-            0,
-            LR_DEFAULTSIZE | LR_SHARED,
-        )
-    }
-    .wrap_err("loading embedded main_icon resource")?;
-    // SAFETY: Sets the large window icon on the live eframe root HWND.
+    let big = load_embedded_icon_metric(SM_CXICON, SM_CYICON)?;
+    let small = load_embedded_icon_metric(SM_CXSMICON, SM_CYSMICON)?;
+
+    // SAFETY: Sets the large taskbar/Alt+Tab icon on the live eframe root HWND.
     let _ = unsafe {
         SendMessageW(
             hwnd,
             WM_SETICON,
             Some(WPARAM(ICON_BIG as usize)),
-            Some(LPARAM(icon.0 as isize)),
+            Some(LPARAM(big.0 as isize)),
         )
     };
-    // SAFETY: Sets the small caption/taskbar icon on the live eframe root HWND.
+    // SAFETY: Sets the small title-bar icon on the live eframe root HWND.
     let _ = unsafe {
         SendMessageW(
             hwnd,
             WM_SETICON,
             Some(WPARAM(ICON_SMALL as usize)),
-            Some(LPARAM(icon.0 as isize)),
+            Some(LPARAM(small.0 as isize)),
         )
     };
     Ok(())

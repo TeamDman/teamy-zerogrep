@@ -13,6 +13,8 @@ use cloud_terrastodon_ui_shell::win32_window::clear_eframe_persisted_window_geom
 use eframe::CreationContext;
 use eframe::NativeOptions;
 use eframe::egui::Context;
+#[cfg(windows)]
+use eframe::egui::IconData;
 use eframe::egui::ViewportBuilder;
 use std::fmt;
 use std::sync::Arc;
@@ -137,15 +139,22 @@ impl DaemonDesktopController {
         let visible = Arc::clone(&self.window_visible);
         visible.store(true, Ordering::SeqCst);
 
+        let persistence_path = state.app_home.0.join("egui_shell_state.ron");
         let thread = thread::Builder::new()
             .name("zerogrep-gui".to_owned())
             .spawn(move || {
+                let viewport = ViewportBuilder::default()
+                    .with_inner_size(DEFAULT_WINDOW_INNER_SIZE)
+                    .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
+                    .with_title("Teamy ZeroGrep");
+                // Suppress eframe's built-in default icon setter so `apply_embedded_window_icon`
+                // keeps the executable's `main_icon` resource from frame 1 without being overwritten.
+                #[cfg(windows)]
+                let viewport = viewport.with_icon(IconData::default());
                 let mut options = NativeOptions {
                     persist_window: false,
-                    viewport: ViewportBuilder::default()
-                        .with_inner_size(DEFAULT_WINDOW_INNER_SIZE)
-                        .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
-                        .with_title("Teamy ZeroGrep"),
+                    persistence_path: Some(persistence_path),
+                    viewport,
                     window_builder: Some(Box::new(|builder| {
                         clear_eframe_persisted_window_geometry(builder, DEFAULT_WINDOW_INNER_SIZE)
                     })),

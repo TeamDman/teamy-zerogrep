@@ -75,6 +75,7 @@ mod platform {
     use super::DaemonTrayCallback;
     use super::DaemonTrayCommand;
     use crate::gui::ZeroGrepRoute;
+    use crate::gui::zerogrep_icon::load_embedded_icon_metric;
     use std::ffi::c_void;
     use std::sync::mpsc::SyncSender;
     use std::sync::mpsc::sync_channel;
@@ -108,10 +109,6 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::GetMessageW;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW;
     use windows::Win32::UI::WindowsAndMessaging::HICON;
-    use windows::Win32::UI::WindowsAndMessaging::IMAGE_ICON;
-    use windows::Win32::UI::WindowsAndMessaging::LR_DEFAULTSIZE;
-    use windows::Win32::UI::WindowsAndMessaging::LR_SHARED;
-    use windows::Win32::UI::WindowsAndMessaging::LoadImageW;
     use windows::Win32::UI::WindowsAndMessaging::MF_SEPARATOR;
     use windows::Win32::UI::WindowsAndMessaging::MF_STRING;
     use windows::Win32::UI::WindowsAndMessaging::MSG;
@@ -119,6 +116,8 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
     use windows::Win32::UI::WindowsAndMessaging::RegisterClassW;
     use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+    use windows::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
+    use windows::Win32::UI::WindowsAndMessaging::SM_CYSMICON;
     use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
     use windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
     use windows::Win32::UI::WindowsAndMessaging::TPM_LEFTALIGN;
@@ -277,21 +276,7 @@ mod platform {
     }
 
     fn load_tray_icon() -> Result<HICON, String> {
-        // SAFETY: Querying the current executable module handle has no preconditions.
-        let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
-        // SAFETY: Loads the shared `main_icon` resource declared in `resources/app.rc`.
-        let handle = unsafe {
-            LoadImageW(
-                Some(HINSTANCE(module.0)),
-                w!("main_icon"),
-                IMAGE_ICON,
-                0,
-                0,
-                LR_DEFAULTSIZE | LR_SHARED,
-            )
-        }
-        .map_err(|error| error.to_string())?;
-        Ok(HICON(handle.0))
+        load_embedded_icon_metric(SM_CXSMICON, SM_CYSMICON).map_err(|error| error.to_string())
     }
 
     fn build_notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {

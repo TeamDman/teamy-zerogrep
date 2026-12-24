@@ -26,7 +26,14 @@ fn add_build_script_inputs() {
 
 /// Embeds the Windows manifest and icon into binaries, examples, and tests.
 fn add_exe_resources() {
-    cargo_instruction(format_args!("rerun-if-changed=resources"));
+    for path in [
+        "resources",
+        "resources/app.rc",
+        "resources/app.manifest",
+        "resources/main.ico",
+    ] {
+        cargo_instruction(format_args!("rerun-if-changed={path}"));
+    }
 
     embed_resource::compile_for_everything("resources/app.rc", embed_resource::NONE)
         .manifest_required()

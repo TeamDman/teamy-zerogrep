@@ -66,6 +66,7 @@ teamy-broker-sdk = { git = "https://github.com/TeamDman/teamy-broker.git", rev =
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Console",

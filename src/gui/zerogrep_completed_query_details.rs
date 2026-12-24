@@ -1,24 +1,44 @@
 use super::ZeroGrepRoute;
 use super::zerogrep_completed_query_row::ZeroGrepCompletedQueryRow;
 use super::zerogrep_shell_views::format_duration_ms;
+use crate::daemon::DaemonCompletedQuery;
 use cloud_terrastodon_ui_shell::reflected_table_row_details::ReflectedTableRowDetails;
 use cloud_terrastodon_ui_shell::reflected_value::ReflectedValue;
 use cloud_terrastodon_ui_shell::shell_tab_open::ShellTabOpen;
 use eframe::egui::ScrollArea;
 use eframe::egui::Ui;
 
-/// Expandable row details showing full target summary, token breakdown, and diagnostics.
-#[derive(Debug, Default)]
-pub struct ZeroGrepCompletedQueryDetails;
+/// Expandable row details showing full target summary, token breakdown, diagnostics,
+/// and reflected Rich/JSON inspection of the underlying [`DaemonCompletedQuery`].
+#[derive(Debug)]
+pub struct ZeroGrepCompletedQueryDetails<'a> {
+    queries: &'a [DaemonCompletedQuery],
+}
 
-impl<'row> ReflectedTableRowDetails<'row, ShellTabOpen<ZeroGrepRoute>>
-    for ZeroGrepCompletedQueryDetails
+impl<'a> ZeroGrepCompletedQueryDetails<'a> {
+    #[must_use]
+    pub const fn new(queries: &'a [DaemonCompletedQuery]) -> Self {
+        Self { queries }
+    }
+
+    fn find_query(&self, row: ReflectedValue<'_>) -> Option<&'a DaemonCompletedQuery> {
+        let entry = row.get::<ZeroGrepCompletedQueryRow>()?;
+        self.queries.iter().find(|query| query.id == entry.id)
+    }
+}
+
+impl<'a: 'row, 'row> ReflectedTableRowDetails<'row, ShellTabOpen<ZeroGrepRoute>>
+    for ZeroGrepCompletedQueryDetails<'a>
 {
     fn height(&self, row: ReflectedValue<'row>) -> f32 {
         let has_diagnostic = row
             .get::<ZeroGrepCompletedQueryRow>()
             .is_some_and(|query| query.diagnostic.is_some());
         if has_diagnostic { 116.0 } else { 76.0 }
+    }
+
+    fn inspectable_value(&self, row: ReflectedValue<'row>) -> Option<ReflectedValue<'row>> {
+        self.find_query(row).map(ReflectedValue::new).or(Some(row))
     }
 
     fn show(
