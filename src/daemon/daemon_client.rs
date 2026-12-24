@@ -317,24 +317,25 @@ impl DaemonClient {
         }
     }
 
-    /// Ask the running local daemon to open (or restore and focus) its native shell window.
+    /// Ask a running local daemon to open (or restore and focus) its native shell window.
+    ///
+    /// Returns `Ok(None)` when no daemon is running (after cleaning any stale discovery file).
     ///
     /// # Errors
-    /// Fails if no daemon is running or if the daemon rejects or fails to show the window.
-    pub async fn show(
+    /// Fails if a live daemon lock is held but unreachable or if the daemon rejects the request.
+    pub async fn try_show(
         app_home: &AppHome,
         route: Option<String>,
         cancellation: &CancellationScope,
-    ) -> eyre::Result<DaemonShowReport> {
+    ) -> eyre::Result<Option<DaemonShowReport>> {
         let (client, _stale_cleaned, note) = Self::connect_for_control(app_home).await?;
         let Some(client) = client else {
-            eyre::bail!(
-                "{}",
-                note.unwrap_or_else(|| {
-                    "No teamy-zerogrep daemon is running. Start one with `teamy-zerogrep daemon serve`."
-                        .to_owned()
-                })
-            );
+            if let Some(note) = note
+                && note.starts_with("Daemon lock is held")
+            {
+                eyre::bail!("{note}");
+            }
+            return Ok(None);
         };
 
         match client
@@ -345,9 +346,27 @@ impl DaemonClient {
             )
             .await?
         {
-            DaemonReply::Show(report) => Ok(report),
+            DaemonReply::Show(report) => Ok(Some(report)),
             _ => Err(eyre::eyre!("unexpected daemon reply to show request")),
         }
+    }
+
+    /// Ask the running local daemon to open (or restore and focus) its native shell window.
+    ///
+    /// # Errors
+    /// Fails if no daemon is running or if the daemon rejects or fails to show the window.
+    pub async fn show(
+        app_home: &AppHome,
+        route: Option<String>,
+        cancellation: &CancellationScope,
+    ) -> eyre::Result<DaemonShowReport> {
+        Self::try_show(app_home, route, cancellation)
+            .await?
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "No teamy-zerogrep daemon is running. Start one with `teamy-zerogrep daemon serve`."
+                )
+            })
     }
 
     /// Fetch a live observability snapshot (active queries, recent queries, sessions, workspaces)

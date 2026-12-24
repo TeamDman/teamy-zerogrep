@@ -28,17 +28,21 @@ pub mod warm;
 use crate::cli::cache::CacheArgs;
 use crate::cli::daemon::DaemonArgs;
 use crate::cli::daemon::DaemonCommand;
+use crate::cli::daemon::serve::DaemonServeArgs;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::home::HomeArgs;
 use crate::cli::output::CliOutput;
+use crate::daemon::DaemonClient;
 use crate::daemon::DaemonRoutingMode;
 use crate::paths::AppHome;
 use arbitrary::Arbitrary;
+use arbitrary::Unstructured;
 use eyre::Context;
 use facet::Facet;
 use figue::FigueBuiltins;
 use figue::{self as args};
 use teamy_cancellation::CancellationScope;
+use tokio::task::spawn_blocking;
 
 /// TeamyStyle Rust CLI and stateful multi-repo MCP server for ZeroGrep Repo-RAM and SubQ sweeps.
 ///
@@ -57,23 +61,32 @@ pub struct Cli {
     #[arbitrary(default)]
     pub builtins: FigueBuiltins,
 
-    /// The command to run.
+    /// The command to run; omitted opens the native daemon window (starting the daemon in the tray if needed).
     #[facet(args::subcommand)]
-    pub command: Command,
+    #[arbitrary(with = arbitrary_command)]
+    pub command: Option<Command>,
+}
+
+fn arbitrary_command(input: &mut Unstructured<'_>) -> arbitrary::Result<Option<Command>> {
+    if input.int_in_range(0..=15_u8)? == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(input.arbitrary()?))
+    }
 }
 
 impl Cli {
     pub(crate) fn serves_mcp(&self) -> bool {
-        matches!(self.command, Command::Mcp(_))
+        matches!(self.command, Some(Command::Mcp(_)))
     }
 
     pub(crate) fn serves_long_lived(&self) -> bool {
         self.serves_mcp()
             || matches!(
                 self.command,
-                Command::Daemon(DaemonArgs {
+                None | Some(Command::Daemon(DaemonArgs {
                     command: DaemonCommand::Serve(_)
-                })
+                }))
             )
     }
 
@@ -92,8 +105,12 @@ impl Cli {
         } else {
             DaemonRoutingMode::Auto
         };
-        let invoke =
-            |cancellation| async move { self.command.invoke(routing, &cancellation).await };
+        let invoke = |cancellation| async move {
+            match self.command {
+                Some(command) => command.invoke(routing, &cancellation).await,
+                None => launch_or_focus_daemon_window(&cancellation).await,
+            }
+        };
         if serving {
             // Let the server finish writing frames/cleanup and join its requests on shutdown.
             let result = runtime.block_on(cancellation.with_async_scope(invoke));
@@ -188,5 +205,40 @@ impl Command {
             Command::Cache(args) => args.invoke(),
             Command::Home(args) => args.invoke(),
         }
+    }
+}
+
+async fn launch_or_focus_daemon_window(
+    cancellation: &CancellationScope,
+) -> eyre::Result<CliOutput> {
+    let home = spawn_blocking(AppHome::resolve).await??;
+    if let Some(report) = DaemonClient::try_show(&home, None, cancellation).await? {
+        tracing::info!(
+            pid = report.pid,
+            launched_window = report.launched_window,
+            "focused existing ZeroGrep daemon window"
+        );
+        return Ok(CliOutput::none());
+    }
+    DaemonServeArgs {
+        state_dir: None,
+        login: false,
+        show: true,
+        no_tray: false,
+    }
+    .invoke(cancellation)
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_args_parses_as_default_window_launch() {
+        let cli = figue::from_slice::<Cli>(&[]).unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.serves_long_lived());
+        assert!(!cli.serves_mcp());
     }
 }

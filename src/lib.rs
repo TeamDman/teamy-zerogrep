@@ -17,7 +17,7 @@ pub mod session;
 pub mod subq;
 pub mod verify;
 #[cfg(windows)]
-mod windows_startup;
+pub mod windows_startup;
 
 use crate::build_version_info::BuildVersionInfo;
 use crate::cli::Cli;

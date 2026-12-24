@@ -908,6 +908,29 @@ async fn daemon_observability_snapshot_and_show_ipc_work_headlessly() -> eyre::R
     assert_eq!(snapshot.recent_queries[0].prompt_tokens, Some(200));
     assert_eq!(snapshot.recent_queries[0].cached_tokens, Some(150));
 
+    // Bare no-argument invocation focuses the already-running daemon and exits cleanly.
+    let home_for_bare = home.0.clone();
+    let cache_for_bare = cache.0.clone();
+    let bare = timeout(
+        WAIT,
+        spawn_blocking(move || run_cli(&home_for_bare, &cache_for_bare, None, &[])),
+    )
+    .await???;
+    assert!(
+        bare.status.success(),
+        "bare invocation failed: {}",
+        String::from_utf8_lossy(&bare.stderr)
+    );
+    let try_show_running = CancellationToken::new()
+        .with_async_scope(|scope| {
+            let home = home.clone();
+            async move { DaemonClient::try_show(&home, None, &scope).await }
+        })
+        .await?;
+    let try_show_running = try_show_running.expect("running daemon should answer try_show");
+    assert!(try_show_running.shown);
+    assert!(!try_show_running.launched_window);
+
     let stop = CancellationToken::new()
         .with_async_scope(|scope| {
             let home = home.clone();
@@ -916,5 +939,13 @@ async fn daemon_observability_snapshot_and_show_ipc_work_headlessly() -> eyre::R
         .await?;
     assert!(stop.stopped);
     timeout(WAIT, serve_handle).await???;
+
+    let try_show_stopped = CancellationToken::new()
+        .with_async_scope(|scope| {
+            let home = home.clone();
+            async move { DaemonClient::try_show(&home, None, &scope).await }
+        })
+        .await?;
+    assert!(try_show_stopped.is_none());
     Ok(())
 }
