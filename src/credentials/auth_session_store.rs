@@ -110,6 +110,17 @@ impl AuthSessionStore {
             .map_or_else(AuthStatusReport::default, |s| s.report(now_unix_ms))
     }
 
+    /// Non-blocking check for whether an unexpired credential lease is currently held.
+    #[must_use]
+    pub fn try_logged_in(&self, now_unix_ms: u64) -> Option<bool> {
+        let guard = self.state.try_read().ok()?;
+        Some(
+            guard
+                .as_ref()
+                .is_some_and(|session| !session.expired(now_unix_ms)),
+        )
+    }
+
     pub async fn logout(&self) -> AuthStatusReport {
         let mut slot = self.flight.lock().await;
         *slot = Weak::new();

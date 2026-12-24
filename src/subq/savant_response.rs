@@ -3,6 +3,9 @@ use super::SavantRequest;
 use super::SavantResult;
 use super::SavantUsage;
 use super::SubqError;
+use super::SubqProgressEvent;
+use super::emit_subq_progress;
+use super::has_subq_progress_observer;
 use super::parse_json_content;
 use super::savant_cost_usd;
 use super::savant_uncached_equivalent_usd;
@@ -15,6 +18,7 @@ use reqwest::Response;
 use std::collections::BTreeMap;
 use std::future::pending;
 use std::time::Duration;
+use std::time::Instant as WallInstant;
 use tokio::time::Instant;
 use tokio::time::sleep_until;
 
@@ -118,14 +122,70 @@ impl SavantResponse {
         Ok((false, false))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit progress fields avoid introducing a single-use parameter bag"
+    )]
+    fn emit_stream_progress(
+        &self,
+        phase: &str,
+        request: &SavantRequest,
+        endpoint: &str,
+        attempt: usize,
+        est_input_tokens: usize,
+        deadline_duration: Option<Duration>,
+        wall_deadline: Option<WallInstant>,
+    ) {
+        if !has_subq_progress_observer() {
+            return;
+        }
+        let reasoning_chars = self.choices.values().map(|r| r.reasoning_chars).sum();
+        let content_chars = self.choices.values().map(|r| r.content.len()).sum();
+        emit_subq_progress(SubqProgressEvent {
+            phase: phase.to_owned(),
+            model: Some(self.model.clone()),
+            endpoint: Some(endpoint.to_owned()),
+            tag: request.tag.clone(),
+            attempt,
+            received_headers: true,
+            est_input_tokens,
+            reasoning_chars,
+            content_chars,
+            ttft_s: self.ttft_s,
+            deadline_s: deadline_duration.map(|d| d.as_secs_f64()),
+            deadline_at: wall_deadline,
+            prompt_tokens: (self.usage.prompt_tokens > 0).then_some(self.usage.prompt_tokens),
+            cached_tokens: (self.usage.cached_tokens > 0).then_some(self.usage.cached_tokens),
+            completion_tokens: (self.usage.completion_tokens > 0)
+                .then_some(self.usage.completion_tokens),
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "Single SSE streaming loop coordinating stall watchdog, early close, and explicit progress metadata without introducing a parameter bag"
+    )]
     pub(super) async fn read(
         &mut self,
         response: Response,
         request: &SavantRequest,
+        endpoint: &str,
+        attempt: usize,
+        est_input_tokens: usize,
         deadline_duration: Option<Duration>,
         grace: Duration,
     ) -> Result<(), SubqError> {
         if !self.streamed {
+            self.emit_stream_progress(
+                "receiving-response",
+                request,
+                endpoint,
+                attempt,
+                est_input_tokens,
+                deadline_duration,
+                None,
+            );
             let bytes = response.bytes().await?;
             let data = facet_json::from_slice(&bytes)
                 .map_err(|error| SubqError::Parse(format!("invalid completion JSON: {error}")))?;
@@ -139,6 +199,17 @@ impl SavantResponse {
                     .ok_or_else(|| SubqError::Config("deadline is out of range".into()))
             })
             .transpose()?;
+        let mut wall_deadline = deadline_duration.and_then(|d| WallInstant::now().checked_add(d));
+        self.emit_stream_progress(
+            "streaming",
+            request,
+            endpoint,
+            attempt,
+            est_input_tokens,
+            deadline_duration,
+            wall_deadline,
+        );
+        let mut last_emitted = WallInstant::now();
         let mut stream = response.bytes_stream();
         let mut buffer = Vec::new();
         let mut close_at = None;
@@ -174,6 +245,7 @@ impl SavantResponse {
                 }
                 break;
             };
+            let had_ttft = self.ttft_s.is_some();
             let mut batch_progress = false;
             for part in bytes?.split_inclusive(|b| *b == b'\n') {
                 buffer.extend_from_slice(part);
@@ -182,6 +254,15 @@ impl SavantResponse {
                     batch_progress |= made_progress;
                     if done {
                         self.saw_done = true;
+                        self.emit_stream_progress(
+                            "stream-done",
+                            request,
+                            endpoint,
+                            attempt,
+                            est_input_tokens,
+                            deadline_duration,
+                            None,
+                        );
                         return Ok(());
                     }
                     buffer.clear();
@@ -196,6 +277,20 @@ impl SavantResponse {
                 && (request.n == 1 || !self.choices.values().any(SavantResult::stopped))
             {
                 deadline = Instant::now().checked_add(duration);
+                wall_deadline = WallInstant::now().checked_add(duration);
+            }
+            if batch_progress && (!had_ttft || last_emitted.elapsed() >= Duration::from_millis(150))
+            {
+                self.emit_stream_progress(
+                    "streaming",
+                    request,
+                    endpoint,
+                    attempt,
+                    est_input_tokens,
+                    deadline_duration,
+                    wall_deadline,
+                );
+                last_emitted = WallInstant::now();
             }
             if close_at.is_none()
                 && let Some(target) = target

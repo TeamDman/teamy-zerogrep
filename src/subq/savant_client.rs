@@ -6,6 +6,7 @@ use super::SavantRequest;
 use super::SavantResult;
 use super::SavantUsage;
 use super::SubqError;
+use super::SubqProgressEvent;
 use super::TpmPacer;
 use super::ack_format;
 use super::constants::CALIBRATION_LARGE_TOKENS;
@@ -15,6 +16,8 @@ use super::constants::MIN_MAX_TOKENS;
 use super::constants::SAVANT_MAX_CONCURRENCY;
 use super::constants::savant_cost_usd;
 use super::constants::savant_uncached_equivalent_usd;
+use super::emit_subq_progress;
+use super::has_subq_progress_observer;
 use super::http;
 use super::savant_response::SavantResponse;
 use super::savant_retry::SavantRetry;
@@ -37,6 +40,7 @@ use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant as WallInstant;
 use teamy_cancellation::CancellationScope;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -96,6 +100,72 @@ impl SavantClient {
         request.payload(&self.config.model, stream)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit progress fields avoid creating a single-use parameter bag"
+    )]
+    fn emit_send_phase(
+        &self,
+        phase: &str,
+        url: &str,
+        tag: Option<&str>,
+        attempts: usize,
+        estimate: usize,
+        deadline_duration: Option<Duration>,
+        deadline_at: Option<WallInstant>,
+    ) {
+        if !has_subq_progress_observer() {
+            return;
+        }
+        emit_subq_progress(SubqProgressEvent {
+            phase: phase.to_owned(),
+            model: Some(self.config.model.clone()),
+            endpoint: Some(url.to_owned()),
+            tag: tag.map(str::to_owned),
+            attempt: attempts,
+            received_headers: false,
+            est_input_tokens: estimate,
+            reasoning_chars: 0,
+            content_chars: 0,
+            ttft_s: None,
+            deadline_s: deadline_duration.map(|d| d.as_secs_f64()),
+            deadline_at,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+        });
+    }
+
+    fn emit_send_completed(
+        finished: &SavantManyResult,
+        url: String,
+        tag: Option<String>,
+        attempts: usize,
+        estimate: usize,
+        deadline_duration: Option<Duration>,
+    ) {
+        if !has_subq_progress_observer() {
+            return;
+        }
+        emit_subq_progress(SubqProgressEvent {
+            phase: "completed-http".to_owned(),
+            model: Some(finished.model.clone()),
+            endpoint: Some(url),
+            tag,
+            attempt: attempts,
+            received_headers: true,
+            est_input_tokens: estimate,
+            reasoning_chars: finished.results.iter().map(|r| r.reasoning_chars).sum(),
+            content_chars: finished.results.iter().map(|r| r.content.len()).sum(),
+            ttft_s: finished.ttft_s,
+            deadline_s: deadline_duration.map(|d| d.as_secs_f64()),
+            deadline_at: None,
+            prompt_tokens: Some(finished.usage.prompt_tokens),
+            cached_tokens: Some(finished.usage.cached_tokens),
+            completion_tokens: Some(finished.usage.completion_tokens),
+        });
+    }
+
     async fn send(
         &self,
         request: &SavantRequest,
@@ -104,17 +174,35 @@ impl SavantClient {
         estimate: usize,
         c: &CancellationScope,
     ) -> Result<SavantManyResult, SubqError> {
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
+        self.emit_send_phase(
+            "waiting-gate",
+            &url,
+            request.tag.as_deref(),
+            attempts,
+            estimate,
+            None,
+            None,
+        );
         let _guard = self.gate.acquire(estimate, c).await?;
+        self.emit_send_phase(
+            "waiting-slot",
+            &url,
+            request.tag.as_deref(),
+            attempts,
+            estimate,
+            None,
+            None,
+        );
         let _slot = self
             .concurrency
             .acquire()
             .await
             .map_err(|_error| SubqError::Cancelled)?;
         http::wait_for_cooldown(&self.cooldown_until).await;
-        let url = format!(
-            "{}/chat/completions",
-            self.config.base_url.trim_end_matches('/')
-        );
         let stream = payload
             .as_object()
             .is_some_and(|o| o.get("stream").is_some());
@@ -130,6 +218,15 @@ impl SavantClient {
                     .ok_or_else(|| SubqError::Config("deadline is out of range".into()))
             })
             .transpose()?;
+        self.emit_send_phase(
+            "posting",
+            &url,
+            request.tag.as_deref(),
+            attempts,
+            estimate,
+            deadline_duration,
+            deadline_duration.and_then(|d| WallInstant::now().checked_add(d)),
+        );
         let post = http::post(
             &self.http,
             &url,
@@ -154,11 +251,23 @@ impl SavantClient {
         data.read(
             response,
             request,
+            &url,
+            attempts,
+            estimate,
             deadline_duration,
             Duration::from_secs_f64(self.config.early_close_grace_s),
         )
         .await?;
-        Ok(data.finish(request, estimate, attempts))
+        let finished = data.finish(request, estimate, attempts);
+        Self::emit_send_completed(
+            &finished,
+            url,
+            request.tag.clone(),
+            attempts,
+            estimate,
+            deadline_duration,
+        );
+        Ok(finished)
     }
 
     async fn post(

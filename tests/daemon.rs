@@ -5,15 +5,24 @@ use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Child;
 use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
+use teamy_cancellation::CancellationScope;
 use teamy_cancellation::CancellationToken;
 use teamy_zerogrep::config::AppConfig;
+use teamy_zerogrep::config::CredentialCacheMode;
+use teamy_zerogrep::config::CredentialProviderKind;
 use teamy_zerogrep::credentials::AuthStatusReport;
+use teamy_zerogrep::credentials::CredentialError;
+use teamy_zerogrep::credentials::LeasedApiKey;
+use teamy_zerogrep::credentials::SubqApiKey;
+use teamy_zerogrep::credentials::SubqCredentialProvider;
 use teamy_zerogrep::daemon::DAEMON_PROTOCOL_VERSION;
 use teamy_zerogrep::daemon::DaemonAuthPolicy;
 use teamy_zerogrep::daemon::DaemonClient;
@@ -21,11 +30,14 @@ use teamy_zerogrep::daemon::DaemonClientFrame;
 use teamy_zerogrep::daemon::DaemonDiscovery;
 use teamy_zerogrep::daemon::DaemonErrorKind;
 use teamy_zerogrep::daemon::DaemonOperation;
+use teamy_zerogrep::daemon::DaemonReply;
 use teamy_zerogrep::daemon::DaemonRequestEnvelope;
 use teamy_zerogrep::daemon::DaemonServer;
 use teamy_zerogrep::daemon::DaemonServerFrame;
+use teamy_zerogrep::daemon::DaemonShowReport;
 use teamy_zerogrep::daemon::DaemonStatusReport;
 use teamy_zerogrep::daemon::DaemonStopReport;
+use teamy_zerogrep::daemon::DaemonUiHost;
 use teamy_zerogrep::daemon::read_frame;
 use teamy_zerogrep::daemon::write_frame;
 use teamy_zerogrep::daemon::write_magic;
@@ -105,7 +117,7 @@ fn spawn_daemon_process(
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_teamy-zerogrep"));
     cmd.env(APP_HOME_ENV_VAR, home)
         .env(APP_CACHE_ENV_VAR, cache)
-        .args(["daemon", "serve"])
+        .args(["daemon", "serve", "--no-tray"])
         .args(extra_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -722,5 +734,187 @@ async fn mcp_server_transparently_shares_running_daemon_auth_and_sessions() -> e
     assert!(stop.stopped);
     let exit = spawn_blocking(move || daemon.wait()).await??;
     assert!(exit.success());
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct MockUiHost {
+    routes: Mutex<Vec<Option<String>>>,
+}
+
+impl DaemonUiHost for MockUiHost {
+    fn show_window(&self, route: Option<String>) -> eyre::Result<DaemonShowReport> {
+        let mut routes = self.routes.lock().unwrap();
+        let first = routes.is_empty();
+        routes.push(route.clone());
+        Ok(DaemonShowReport {
+            shown: true,
+            launched_window: first,
+            route,
+            pid: Some(std::process::id()),
+            endpoint: None,
+            note: "mock window shown".to_owned(),
+        })
+    }
+
+    fn window_visible(&self) -> bool {
+        !self.routes.lock().unwrap().is_empty()
+    }
+
+    fn tray_active(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug)]
+struct TestKeyProvider(&'static str);
+
+impl SubqCredentialProvider for TestKeyProvider {
+    fn acquire<'a>(
+        &'a self,
+        _cancellation: &'a CancellationScope,
+    ) -> Pin<Box<dyn Future<Output = Result<LeasedApiKey, CredentialError>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(LeasedApiKey {
+                key: SubqApiKey::new(self.0)?,
+                provider: CredentialProviderKind::Env,
+                destination: None,
+                expires_at_unix_ms: Some(u64::MAX),
+                monotonic_deadline: None,
+                lease_id: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end daemon IPC test covering show, warm, observability snapshot, and graceful stop"
+)]
+async fn daemon_observability_snapshot_and_show_ipc_work_headlessly() -> eyre::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = AppHome(temp.path().join("home"));
+    let cache = CacheHome(temp.path().join("cache"));
+    let repo = temp.path().join("obs-repo");
+    fs::create_dir_all(&repo)?;
+    fs::write(repo.join("main.rs"), "fn main() {}\n")?;
+
+    let mock = setup_mock_subq(&home).await?;
+    let mut config = AppConfig::load(&home)?;
+    config.values.credential.provider = CredentialProviderKind::Env;
+
+    let server = CancellationToken::new()
+        .with_async_scope(|scope| {
+            let home = home.clone();
+            let cache = cache.clone();
+            let config = config.clone();
+            async move { DaemonServer::bind(home, cache, None, &config, false, &scope).await }
+        })
+        .await?;
+    let ui_host = Arc::new(MockUiHost::default());
+    server.set_ui_host(Some(Arc::clone(&ui_host) as Arc<dyn DaemonUiHost>));
+    // Seed an authenticated lease in the in-process daemon without touching process env.
+    CancellationToken::new()
+        .with_async_scope(|scope| {
+            let auth = Arc::clone(server.state().auth());
+            async move {
+                auth.login(
+                    &TestKeyProvider(TEST_KEY),
+                    CredentialCacheMode::ProcessSession,
+                    &scope,
+                )
+                .await
+                .map_err(eyre::Report::from)
+            }
+        })
+        .await?;
+
+    let serve_token = CancellationToken::new();
+    let serve_handle = {
+        let serve_token = serve_token.clone();
+        tokio::spawn(async move {
+            serve_token
+                .with_async_scope(|scope| async move { server.serve(&scope).await })
+                .await
+        })
+    };
+
+    // Trigger `daemon show --route activity` over authenticated loopback IPC.
+    let show = CancellationToken::new()
+        .with_async_scope(|scope| {
+            let home = home.clone();
+            async move { DaemonClient::show(&home, Some("activity".to_owned()), &scope).await }
+        })
+        .await?;
+    assert!(show.shown);
+    assert!(show.launched_window);
+    assert_eq!(show.route.as_deref(), Some("activity"));
+
+    // Run a warm query through the daemon so observability records recent query, session & root.
+    let mock_task = tokio::spawn(async move {
+        let (mut socket, _) = mock.accept().await?;
+        let _headers = read_http_request(&mut socket).await?;
+        reply_warm_ack(&mut socket).await?;
+        eyre::Ok(())
+    });
+    let roots = RootSet::new(vec![NamedRoot::parse_cli_spec(
+        &format!("obs={}", repo.display()),
+        RootRole::Peer,
+    )?])?;
+    let warm_req = WarmRequest {
+        target: SessionTarget::AdHoc(roots),
+        state_dir: None,
+        effort: ReasoningEffort::Low,
+    };
+    let reply = CancellationToken::new()
+        .with_async_scope(|scope| {
+            let home = home.clone();
+            let cache = cache.clone();
+            async move {
+                let client = DaemonClient::try_connect(&home, &cache)
+                    .await?
+                    .expect("daemon must be discoverable");
+                client
+                    .call(
+                        DaemonOperation::Warm(warm_req),
+                        DaemonAuthPolicy::ExistingOnly,
+                        &scope,
+                    )
+                    .await
+            }
+        })
+        .await?;
+    assert!(matches!(reply, DaemonReply::Warm(WarmReport { .. })));
+    timeout(WAIT, mock_task).await???;
+
+    let snapshot = CancellationToken::new()
+        .with_async_scope(|scope| {
+            let home = home.clone();
+            async move { DaemonClient::snapshot(&home, &scope).await }
+        })
+        .await?;
+    assert!(snapshot.logged_in);
+    assert!(snapshot.window_visible);
+    assert!(snapshot.tray_active);
+    assert_eq!(snapshot.active_queries.len(), 0);
+    assert_eq!(snapshot.sessions.len(), 1);
+    assert!(snapshot.sessions[0].warmed);
+    assert!(snapshot.sessions[0].base_tokens > 0);
+    assert_eq!(snapshot.workspaces.len(), 1);
+    assert_eq!(snapshot.recent_queries.len(), 1);
+    assert_eq!(snapshot.recent_queries[0].operation, "warm");
+    assert!(snapshot.recent_queries[0].succeeded);
+    assert_eq!(snapshot.recent_queries[0].prompt_tokens, Some(200));
+    assert_eq!(snapshot.recent_queries[0].cached_tokens, Some(150));
+
+    let stop = CancellationToken::new()
+        .with_async_scope(|scope| {
+            let home = home.clone();
+            async move { DaemonClient::stop(&home, &scope).await }
+        })
+        .await?;
+    assert!(stop.stopped);
+    timeout(WAIT, serve_handle).await???;
     Ok(())
 }

@@ -5,10 +5,12 @@ use super::DaemonDiscovery;
 use super::DaemonError;
 use super::DaemonErrorKind;
 use super::DaemonLock;
+use super::DaemonObservabilitySnapshot;
 use super::DaemonOperation;
 use super::DaemonReply;
 use super::DaemonRequestEnvelope;
 use super::DaemonServerFrame;
+use super::DaemonShowReport;
 use super::DaemonStatusReport;
 use super::DaemonStopReport;
 use super::read_frame;
@@ -312,6 +314,72 @@ impl DaemonClient {
         {
             DaemonReply::Stop(report) => Ok(report),
             _ => Err(eyre::eyre!("unexpected daemon reply to stop request")),
+        }
+    }
+
+    /// Ask the running local daemon to open (or restore and focus) its native shell window.
+    ///
+    /// # Errors
+    /// Fails if no daemon is running or if the daemon rejects or fails to show the window.
+    pub async fn show(
+        app_home: &AppHome,
+        route: Option<String>,
+        cancellation: &CancellationScope,
+    ) -> eyre::Result<DaemonShowReport> {
+        let (client, _stale_cleaned, note) = Self::connect_for_control(app_home).await?;
+        let Some(client) = client else {
+            eyre::bail!(
+                "{}",
+                note.unwrap_or_else(|| {
+                    "No teamy-zerogrep daemon is running. Start one with `teamy-zerogrep daemon serve`."
+                        .to_owned()
+                })
+            );
+        };
+
+        match client
+            .call(
+                DaemonOperation::ShowWindow { route },
+                DaemonAuthPolicy::ExistingOnly,
+                cancellation,
+            )
+            .await?
+        {
+            DaemonReply::Show(report) => Ok(report),
+            _ => Err(eyre::eyre!("unexpected daemon reply to show request")),
+        }
+    }
+
+    /// Fetch a live observability snapshot (active queries, recent queries, sessions, workspaces)
+    /// from the running local daemon.
+    ///
+    /// # Errors
+    /// Fails if no daemon is running or if the snapshot RPC fails.
+    pub async fn snapshot(
+        app_home: &AppHome,
+        cancellation: &CancellationScope,
+    ) -> eyre::Result<DaemonObservabilitySnapshot> {
+        let (client, _stale_cleaned, note) = Self::connect_for_control(app_home).await?;
+        let Some(client) = client else {
+            eyre::bail!(
+                "{}",
+                note.unwrap_or_else(|| {
+                    "No teamy-zerogrep daemon is running. Start one with `teamy-zerogrep daemon serve`."
+                        .to_owned()
+                })
+            );
+        };
+
+        match client
+            .call(
+                DaemonOperation::Snapshot,
+                DaemonAuthPolicy::ExistingOnly,
+                cancellation,
+            )
+            .await?
+        {
+            DaemonReply::Snapshot(snapshot) => Ok(*snapshot),
+            _ => Err(eyre::eyre!("unexpected daemon reply to snapshot request")),
         }
     }
 

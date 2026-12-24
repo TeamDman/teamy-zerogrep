@@ -6,6 +6,7 @@ pub mod credentials;
 mod ctmp_provider;
 pub mod daemon;
 pub mod domain;
+pub mod gui;
 pub mod index;
 pub mod logging_init;
 pub mod mcp;

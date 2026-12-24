@@ -1,10 +1,17 @@
 use super::DAEMON_PROTOCOL_VERSION;
+use super::DaemonActivityTracker;
 use super::DaemonAuthPolicy;
 use super::DaemonLogEvent;
+use super::DaemonObservabilitySnapshot;
 use super::DaemonOperation;
 use super::DaemonReply;
+use super::DaemonSessionOverview;
 use super::DaemonSessionSummary;
+use super::DaemonShowReport;
 use super::DaemonStatusReport;
+use super::DaemonUiHost;
+use super::DaemonWorkspaceRootRef;
+use super::DaemonWorkspaceSummary;
 use crate::build_version_info::BuildVersionInfo;
 use crate::config::AppConfig;
 use crate::config::CredentialProviderKind;
@@ -13,16 +20,20 @@ use crate::domain::SessionId;
 use crate::domain::SessionTarget;
 use crate::operations;
 use crate::operations::SessionRequest;
+use crate::packer::Calibration;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::session::SessionStatus;
 use crate::session::SessionStore;
 use crate::subq::SubqRuntime;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::env;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::PoisonError;
+use std::sync::RwLock as SyncRwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -102,8 +113,10 @@ pub struct DaemonState {
     pub(crate) runtime: Arc<SubqRuntime>,
     pub(crate) instance_id: String,
     pub(crate) started_at_unix_ms: u64,
-    pub(crate) endpoint: RwLock<Option<String>>,
+    pub(crate) endpoint: SyncRwLock<Option<String>>,
     pub(crate) in_flight: AtomicUsize,
+    pub(crate) activity: Arc<DaemonActivityTracker>,
+    ui_host: SyncRwLock<Option<Arc<dyn DaemonUiHost>>>,
     explicitly_logged_out: AtomicBool,
     sessions: RwLock<HashMap<SessionKey, Arc<Mutex<DaemonSessionEntry>>>>,
 }
@@ -144,15 +157,247 @@ impl DaemonState {
             runtime,
             instance_id,
             started_at_unix_ms: AuthSessionStore::now_unix_ms(),
-            endpoint: RwLock::new(None),
+            endpoint: SyncRwLock::new(None),
             in_flight: AtomicUsize::new(0),
+            activity: Arc::new(DaemonActivityTracker::new()),
+            ui_host: SyncRwLock::new(None),
             explicitly_logged_out: AtomicBool::new(false),
             sessions: RwLock::default(),
         })
     }
 
-    pub(crate) async fn set_endpoint(&self, endpoint: String) {
-        *self.endpoint.write().await = Some(endpoint);
+    pub(crate) fn set_endpoint(&self, endpoint: String) {
+        *self
+            .endpoint
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(endpoint);
+    }
+
+    /// Current bound loopback TCP endpoint, if already bound.
+    #[must_use]
+    pub fn endpoint(&self) -> Option<String> {
+        self.endpoint
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Access the live in-process activity tracker for active and recent daemon queries.
+    #[must_use]
+    pub fn activity(&self) -> &Arc<DaemonActivityTracker> {
+        &self.activity
+    }
+
+    /// Access the daemon's shared in-memory credential store.
+    #[must_use]
+    pub fn auth(&self) -> &Arc<AuthSessionStore> {
+        &self.runtime.auth
+    }
+
+    /// Attach or replace the optional desktop UI / tray controller.
+    pub fn set_ui_host(&self, host: Option<Arc<dyn DaemonUiHost>>) {
+        *self.ui_host.write().unwrap_or_else(PoisonError::into_inner) = host;
+    }
+
+    /// Forward a `daemon show` request to the attached desktop UI host, if any.
+    ///
+    /// # Errors
+    /// Propagates window launch errors from the attached host.
+    pub fn show_window(&self, route: Option<String>) -> eyre::Result<DaemonShowReport> {
+        let host = self
+            .ui_host
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(host) = host {
+            host.show_window(route)
+        } else {
+            Ok(DaemonShowReport {
+                shown: false,
+                launched_window: false,
+                route,
+                pid: Some(std::process::id()),
+                endpoint: self.endpoint(),
+                note: "Daemon is running without an attached desktop UI controller.".to_owned(),
+            })
+        }
+    }
+
+    /// Cooperatively cancel an active daemon query by its activity ID.
+    #[must_use]
+    pub fn cancel_active_query(&self, id: u64) -> bool {
+        self.activity.cancel(id, "cancelled from daemon UI")
+    }
+
+    /// Build a point-in-time read-only observability snapshot without blocking on async locks.
+    ///
+    /// Suitable for calling from the UI background worker or unit tests.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Assembles all four observability sections (daemon metadata, queries, sessions, workspaces) in one pass"
+    )]
+    pub fn observability_snapshot_sync(&self) -> DaemonObservabilitySnapshot {
+        let now_ms = AuthSessionStore::now_unix_ms();
+        let (active_queries, recent_queries) = self.activity.snapshot();
+
+        let mut active_by_session: HashMap<SessionId, usize> = HashMap::new();
+        for query in &active_queries {
+            if let Some(session_id) = &query.session_id {
+                *active_by_session.entry(session_id.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let mut memory_sessions: HashMap<SessionId, DaemonSessionSummary> = HashMap::new();
+        if let Ok(map) = self.sessions.try_read() {
+            for handle in map.values() {
+                if let Ok(guard) = handle.try_lock() {
+                    let summary = guard.summary();
+                    memory_sessions.insert(summary.session_id.clone(), summary);
+                }
+            }
+        }
+
+        let mut sessions = Vec::new();
+        let mut workspace_map: BTreeMap<PathBuf, DaemonWorkspaceSummary> = BTreeMap::new();
+        if let Ok(store) = SessionStore::new(&self.cache_home, self.default_state_dir.as_deref())
+            && let Ok(ids) = store.list()
+        {
+            for id in ids {
+                let Ok(meta) = store.load_metadata(&id) else {
+                    continue;
+                };
+                let memory = memory_sessions.remove(&id);
+                let active_query_count = active_by_session.get(&id).copied().unwrap_or(0);
+                let mut root_refs = Vec::with_capacity(meta.status.roots.as_slice().len());
+                for root in meta.status.roots.as_slice() {
+                    let path = root.path.as_path().to_path_buf();
+                    let exists = path.exists();
+                    root_refs.push(DaemonWorkspaceRootRef {
+                        alias: root.alias.as_str().to_owned(),
+                        role: root.role,
+                        path: path.clone(),
+                        exists_on_disk: exists,
+                    });
+                    let entry = workspace_map.entry(path.clone()).or_insert_with(|| {
+                        DaemonWorkspaceSummary {
+                            path,
+                            aliases: Vec::new(),
+                            session_ids: Vec::new(),
+                            exists_on_disk: exists,
+                            total_base_tokens: 0,
+                        }
+                    });
+                    let alias = root.alias.as_str().to_owned();
+                    if !entry.aliases.contains(&alias) {
+                        entry.aliases.push(alias);
+                    }
+                    if !entry.session_ids.contains(&id) {
+                        entry.session_ids.push(id.clone());
+                        entry.total_base_tokens = entry
+                            .total_base_tokens
+                            .saturating_add(meta.status.base_tokens);
+                    }
+                }
+                let last_used_unix_ms = memory
+                    .as_ref()
+                    .map(|m| m.last_used_unix_ms)
+                    .or(meta.modified_unix_ms);
+                sessions.push(DaemonSessionOverview {
+                    session_id: id,
+                    state_dir: self.default_state_dir.clone(),
+                    roots: root_refs,
+                    warmed: meta.status.warmed,
+                    in_memory_warm: memory.as_ref().is_some_and(|m| m.warmed),
+                    prompt_version_matches: meta.status.prompt_version_matches,
+                    needs_compaction: meta.status.needs_compaction,
+                    base_tokens: meta.status.base_tokens,
+                    delta_tokens: meta.status.delta_tokens,
+                    delta_count: meta.status.delta_count,
+                    max_tokens: meta.max_tokens,
+                    calls: meta.status.calls,
+                    prompt_tokens: meta.stats.prompt_tokens,
+                    cached_tokens: meta.stats.cached_tokens,
+                    completion_tokens: meta.stats.completion_tokens,
+                    cost_usd: meta.stats.cost_usd,
+                    prefix_sha256: Some(meta.status.prefix_sha256.as_str().to_owned()),
+                    prompt_cache_key: Some(meta.status.prompt_cache_key),
+                    last_used_unix_ms,
+                    active_query_count,
+                });
+            }
+        }
+        // Include any in-memory tracked sessions living under an overridden `--state-dir`.
+        for (id, memory) in memory_sessions {
+            let active_query_count = active_by_session.get(&id).copied().unwrap_or(0);
+            sessions.push(DaemonSessionOverview {
+                session_id: id,
+                state_dir: memory.state_dir,
+                roots: Vec::new(),
+                warmed: memory.warmed,
+                in_memory_warm: memory.warmed,
+                prompt_version_matches: true,
+                needs_compaction: false,
+                base_tokens: 0,
+                delta_tokens: 0,
+                delta_count: memory.delta_count,
+                max_tokens: u64::from(self.runtime.max_context_tokens.get()),
+                calls: memory.calls,
+                prompt_tokens: 0,
+                cached_tokens: 0,
+                completion_tokens: 0,
+                cost_usd: 0.0,
+                prefix_sha256: memory.prefix_sha256,
+                prompt_cache_key: memory.prompt_cache_key,
+                last_used_unix_ms: Some(memory.last_used_unix_ms),
+                active_query_count,
+            });
+        }
+        sessions.sort_by(|left, right| {
+            right
+                .last_used_unix_ms
+                .cmp(&left.last_used_unix_ms)
+                .then_with(|| left.session_id.cmp(&right.session_id))
+        });
+
+        let workspaces = workspace_map.into_values().collect();
+        let calibration = Calibration::load(&self.cache_home).unwrap_or_default();
+        let (window_visible, tray_active) = self
+            .ui_host
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or((false, false), |host| {
+                (host.window_visible(), host.tray_active())
+            });
+        let logged_in = self.runtime.auth.try_logged_in(now_ms).unwrap_or(false);
+
+        DaemonObservabilitySnapshot {
+            instance_id: self.instance_id.clone(),
+            pid: std::process::id(),
+            endpoint: self.endpoint(),
+            started_at_unix_ms: self.started_at_unix_ms,
+            uptime_ms: now_ms.saturating_sub(self.started_at_unix_ms),
+            captured_at_unix_ms: now_ms,
+            app_home: self.app_home.0.clone(),
+            cache_dir: self.cache_home.0.clone(),
+            default_state_dir: self.default_state_dir.clone(),
+            version: BuildVersionInfo::current(),
+            logged_in,
+            credential_provider: self.config.values.credential.provider,
+            savant_model: self.config.values.savant_model.clone(),
+            snap_model: self.config.values.snap_model.clone(),
+            max_context_tokens: u64::from(self.runtime.max_context_tokens.get()),
+            max_input_tpm: self.config.values.max_input_tpm,
+            calibration_multiplier: calibration.multiplier,
+            calibration_source: calibration.source,
+            window_visible,
+            tray_active,
+            active_queries,
+            recent_queries,
+            sessions,
+            workspaces,
+        }
     }
 
     /// Authenticate the daemon's shared credential store immediately (e.g. `daemon serve --login`).
@@ -289,7 +534,7 @@ impl DaemonState {
             }
         }
         warm_sessions.sort_by(|left, right| left.session_id.cmp(&right.session_id));
-        let endpoint = self.endpoint.read().await.clone();
+        let endpoint = self.endpoint();
         Ok(DaemonStatusReport {
             running: true,
             reachable: true,
@@ -395,6 +640,20 @@ impl DaemonState {
             DaemonOperation::Status => Ok(DaemonReply::Status(Box::new(
                 self.status_report(cancellation).await?,
             ))),
+            DaemonOperation::Snapshot => {
+                let logged_in = self
+                    .runtime
+                    .auth
+                    .status(AuthSessionStore::now_unix_ms())
+                    .await
+                    .logged_in;
+                let mut snapshot = self.observability_snapshot_sync();
+                snapshot.logged_in = logged_in;
+                Ok(DaemonReply::Snapshot(Box::new(snapshot)))
+            }
+            DaemonOperation::ShowWindow { route } => {
+                Ok(DaemonReply::Show(self.show_window(route)?))
+            }
             DaemonOperation::Stop => Err(eyre::eyre!(
                 "daemon stop must be handled by the server control loop"
             )),

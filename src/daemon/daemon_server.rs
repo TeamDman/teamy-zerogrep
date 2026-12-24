@@ -10,6 +10,7 @@ use super::DaemonReply;
 use super::DaemonServerFrame;
 use super::DaemonState;
 use super::DaemonStopReport;
+use super::DaemonUiHost;
 use super::constant_time_eq;
 use super::read_frame;
 use super::read_magic;
@@ -17,6 +18,7 @@ use super::write_frame;
 use crate::config::AppConfig;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
+use crate::subq::with_subq_progress_observer;
 use eyre::WrapErr;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
@@ -117,7 +119,7 @@ impl DaemonServer {
         let local_addr = listener
             .local_addr()
             .wrap_err("failed to inspect bound daemon address")?;
-        state.set_endpoint(local_addr.to_string()).await;
+        state.set_endpoint(local_addr.to_string());
 
         let auth_nonce = DaemonDiscovery::generate_auth_nonce();
         let discovery = DaemonDiscovery::new(
@@ -158,6 +160,21 @@ impl DaemonServer {
     #[must_use]
     pub fn endpoint(&self) -> &str {
         &self.discovery.endpoint
+    }
+
+    #[must_use]
+    pub fn state(&self) -> &Arc<DaemonState> {
+        &self.state
+    }
+
+    #[must_use]
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    /// Attach a desktop UI / system tray host before starting [`Self::serve`].
+    pub fn set_ui_host(&self, host: Option<Arc<dyn DaemonUiHost>>) {
+        self.state.set_ui_host(host);
     }
 
     /// Serve connections until either `cancellation` fires or an authenticated `daemon stop` call
@@ -368,9 +385,20 @@ async fn run_authenticated_request(
     drained: Arc<Notify>,
     envelope: super::DaemonRequestEnvelope,
 ) {
-    let in_flight_guard = (!matches!(envelope.operation, DaemonOperation::Status))
-        .then(|| InFlightGuard::acquire(&state, &drained));
+    let in_flight_guard = (!matches!(
+        envelope.operation,
+        DaemonOperation::Status | DaemonOperation::Snapshot | DaemonOperation::ShowWindow { .. }
+    ))
+    .then(|| InFlightGuard::acquire(&state, &drained));
     let request_token = CancellationToken::new();
+    let activity_id = envelope.operation.tracks_activity().then(|| {
+        state.activity.begin(
+            envelope.operation.label(),
+            envelope.operation.session_id_hint(),
+            envelope.operation.target_summary(),
+            request_token.clone(),
+        )
+    });
     let cancel_bridge = {
         let shutdown = shutdown.clone();
         let request_token = request_token.clone();
@@ -404,15 +432,24 @@ async fn run_authenticated_request(
     let operation = envelope.operation;
     let auth_policy = envelope.auth_policy;
     let exec_state = Arc::clone(&state);
+    let progress_activity = Arc::clone(&state.activity);
     let exec_token = request_token.clone();
     let operation_handle = tokio::spawn(async move {
-        exec_token
-            .with_async_scope(|scope| async move {
-                exec_state
-                    .execute(operation, auth_policy, &log_tx, &scope)
-                    .await
-            })
-            .await
+        let run = async move {
+            exec_token
+                .with_async_scope(|scope| async move {
+                    exec_state
+                        .execute(operation, auth_policy, &log_tx, &scope)
+                        .await
+                })
+                .await
+        };
+        if let Some(id) = activity_id {
+            let sink = progress_activity.progress_sink(id);
+            with_subq_progress_observer(sink, run).await
+        } else {
+            run.await
+        }
     });
 
     while let Some(log_event) = log_rx.recv().await {
@@ -423,17 +460,8 @@ async fn run_authenticated_request(
         }
     }
 
-    let response_frame = match operation_handle.await {
-        Ok(Ok(reply)) => DaemonServerFrame::Ok(Box::new(reply)),
-        Ok(Err(error)) => DaemonServerFrame::Err(DaemonError::from_report(&error)),
-        Err(join_error) => {
-            tracing::error!(%join_error, "daemon request worker task panicked");
-            DaemonServerFrame::Err(DaemonError::new(
-                DaemonErrorKind::OperationFailed,
-                format!("daemon request worker failed: {join_error}"),
-            ))
-        }
-    };
+    let response_frame =
+        finish_authenticated_request(operation_handle.await, &state, &request_token, activity_id);
 
     cancel_bridge.abort();
     // Release the in-flight slot before sending the terminal frame so a client that immediately
@@ -441,6 +469,43 @@ async fn run_authenticated_request(
     drop(in_flight_guard);
     if let Err(error) = write_frame(&mut writer, &response_frame).await {
         tracing::debug!(%error, "failed to deliver daemon response frame to client");
+    }
+}
+
+fn finish_authenticated_request(
+    outcome: Result<eyre::Result<DaemonReply>, tokio::task::JoinError>,
+    state: &DaemonState,
+    request_token: &CancellationToken,
+    activity_id: Option<u64>,
+) -> DaemonServerFrame {
+    match outcome {
+        Ok(Ok(reply)) => {
+            if let Some(id) = activity_id {
+                state.activity.finish(id, true, false, None);
+            }
+            DaemonServerFrame::Ok(Box::new(reply))
+        }
+        Ok(Err(error)) => {
+            let daemon_error = DaemonError::from_report(&error);
+            if let Some(id) = activity_id {
+                let cancelled =
+                    daemon_error.kind == DaemonErrorKind::Cancelled || request_token.is_cancelled();
+                state
+                    .activity
+                    .finish(id, false, cancelled, Some(daemon_error.message.clone()));
+            }
+            DaemonServerFrame::Err(daemon_error)
+        }
+        Err(join_error) => {
+            tracing::error!(%join_error, "daemon request worker task panicked");
+            let message = format!("daemon request worker failed: {join_error}");
+            if let Some(id) = activity_id {
+                state
+                    .activity
+                    .finish(id, false, false, Some(message.clone()));
+            }
+            DaemonServerFrame::Err(DaemonError::new(DaemonErrorKind::OperationFailed, message))
+        }
     }
 }
 
@@ -483,7 +548,7 @@ async fn handle_stop_request(
         }
     }
 
-    let endpoint = state.endpoint.read().await.clone();
+    let endpoint = state.endpoint();
     let remaining = state.in_flight.load(Ordering::SeqCst);
     let report = DaemonStopReport {
         stopped: true,

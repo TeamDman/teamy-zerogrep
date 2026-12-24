@@ -16,6 +16,8 @@ documentation = "https://github.com/TeamDman/teamy-zerogrep"
 cloud_terrastodon_ctmp = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ctmp" }
 cloud_terrastodon_ctmp_vox = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ctmp_vox" }
 cloud_terrastodon_registry = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/registry" }
+cloud_terrastodon_ui_shell = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ui_shell" }
+eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "persistence"] }
 ignore = "0.4"
 regex = "1"
 globset = "0.4"
@@ -59,6 +61,7 @@ tempfile = "3"
 tokio = { version = "1.49.0", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 teamy-broker-sdk = { git = "https://github.com/TeamDman/teamy-broker.git", rev = "7bfe82a", package = "teamy-broker-sdk" }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
@@ -66,8 +69,12 @@ windows = { version = "0.62.2", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Console",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+winit = { version = "0.30", default-features = false }
 
 [features]
 default = ["treesitter"]

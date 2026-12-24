@@ -1,6 +1,7 @@
 use super::Ledger;
 use super::PROMPT_VERSION;
 use super::RepoRamSession;
+use super::SessionMetadataSummary;
 use super::SessionStateV1;
 use super::SessionStats;
 use super::SessionStatus;
@@ -21,6 +22,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::UNIX_EPOCH;
 use teamy_cancellation::CancellationScope;
 
 const SESSION_MARKER: &str = ".teamy-zerogrep-session";
@@ -327,6 +329,35 @@ impl SessionStore {
         }
         session.store.counter.calibration.multiplier = session.state.manifest.multiplier;
         Ok(session)
+    }
+
+    /// Load lightweight metadata from `session.json` without reading `base_snapshot.txt`.
+    ///
+    /// # Errors
+    /// Rejects invalid session IDs, missing sessions, or corrupt metadata JSON.
+    pub fn load_metadata(&self, id: &SessionId) -> eyre::Result<SessionMetadataSummary> {
+        SessionId::new(id.as_str())?;
+        let dir = self.path(id);
+        let meta = dir.join("session.json");
+        eyre::ensure!(
+            Self::regular_file_exists(&meta)?,
+            "session '{}' does not exist",
+            id.as_str()
+        );
+        let modified_unix_ms = fs::metadata(&meta)
+            .ok()
+            .and_then(|info| info.modified().ok())
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
+        let json = fs::read_to_string(&meta)?;
+        let state = SessionStateV1::parse(&json, id)?;
+        Ok(SessionMetadataSummary {
+            status: state.status(),
+            stats: state.stats,
+            max_tokens: u64::from(state.config.max_tokens.get()),
+            multiplier: state.manifest.multiplier,
+            modified_unix_ms,
+        })
     }
     fn is_session(dir: &Path, id: &SessionId) -> eyre::Result<bool> {
         if Self::regular_file_exists(&dir.join(SESSION_MARKER))? {

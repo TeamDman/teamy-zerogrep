@@ -1,3 +1,5 @@
+use super::DaemonObservabilitySnapshot;
+use super::DaemonShowReport;
 use super::DaemonStatusReport;
 use super::DaemonStopReport;
 use crate::credentials::AuthStatusReport;
@@ -18,6 +20,8 @@ use facet::Facet;
 pub enum DaemonReply {
     Status(Box<DaemonStatusReport>),
     Stop(DaemonStopReport),
+    Show(DaemonShowReport),
+    Snapshot(Box<DaemonObservabilitySnapshot>),
     Auth(AuthStatusReport),
     Session(SessionReport),
     Locate(LocateReport),

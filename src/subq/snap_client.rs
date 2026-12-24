@@ -8,7 +8,10 @@ use super::SnapLedgerEntry;
 use super::SnapQuestion;
 use super::SnapResponse;
 use super::SubqError;
+use super::SubqProgressEvent;
 use super::backoff_delay;
+use super::emit_subq_progress;
+use super::has_subq_progress_observer;
 use super::http;
 use super::snap_cost_usd;
 use super::strict_schema::field;
@@ -88,6 +91,25 @@ impl SnapClient {
             .await
             .map_err(|_closed| SubqError::Cancelled)?;
         http::wait_for_cooldown(&self.cooldown_until).await;
+        if has_subq_progress_observer() {
+            emit_subq_progress(SubqProgressEvent {
+                phase: "snap-query".to_owned(),
+                model: Some(self.model.clone()),
+                endpoint: Some(self.url.clone()),
+                tag: Some("snap".to_owned()),
+                attempt: attempts,
+                received_headers: false,
+                est_input_tokens: 0,
+                reasoning_chars: 0,
+                content_chars: 0,
+                ttft_s: None,
+                deadline_s: None,
+                deadline_at: None,
+                prompt_tokens: None,
+                cached_tokens: None,
+                completion_tokens: None,
+            });
+        }
         let response = http::post(
             &self.http,
             &self.url,

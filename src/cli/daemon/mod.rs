@@ -1,4 +1,5 @@
 pub mod serve;
+pub mod show;
 pub mod status;
 pub mod stop;
 mod zerogrep_daemon_cli;
