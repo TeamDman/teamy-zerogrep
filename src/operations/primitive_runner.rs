@@ -24,7 +24,10 @@ use crate::session::SessionStore;
 use crate::subq::SavantRequest;
 use crate::subq::SavantResult;
 use crate::subq::SubqError;
+use crate::subq::SubqProgressEvent;
 use crate::subq::SubqRuntime;
+use crate::subq::emit_subq_progress;
+use crate::subq::has_subq_progress_observer;
 use crate::verify::Adjudicator;
 use crate::verify::GroundingVerifier;
 use facet_value::Value;
@@ -35,6 +38,10 @@ use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 use tokio::task::spawn_blocking;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Linear Repo-RAM primitive pipeline keeping snapshot prep, fallback, Savant execution, grounding, and usage recording visible together"
+)]
 pub(super) async fn run(
     primitive: Primitive,
     mut task: String,
@@ -67,6 +74,13 @@ pub(super) async fn run(
     let scope = c.clone();
     let requested = target.clone();
     let state = state_dir.clone();
+    if has_subq_progress_observer() {
+        emit_subq_progress(SubqProgressEvent::phase(
+            "preparing-snapshot",
+            Some("savant_ram"),
+            Some("hashing snapshot & delta"),
+        ));
+    }
     let session = spawn_blocking(move || -> eyre::Result<_> {
         let store = SessionStore::new(&cache_home, state.as_deref())?;
         let session = store.resolve_current(requested, max_tokens, &scope)?;
@@ -74,10 +88,15 @@ pub(super) async fn run(
         Ok((store, session, ledger))
     })
     .await?;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "configured first-token timeout seconds fit cleanly in f64"
+    )]
+    let first_token_deadline_s = runtime.first_token_timeout_secs as f64;
     let mut request = SavantRequest {
         response_format: Some(primitive.format()?),
         stream: true,
-        deadline_s: Some(180.0),
+        deadline_s: Some(first_token_deadline_s),
         reasoning_effort: effort,
         tag: Some(primitive.name().into()),
         ..Default::default()
@@ -105,6 +124,13 @@ pub(super) async fn run(
             )
         }
         Err(err) if err.is::<PackBudgetError>() => {
+            if has_subq_progress_observer() {
+                emit_subq_progress(SubqProgressEvent::phase(
+                    "preparing-snapshot",
+                    Some("focus_pack_fallback"),
+                    Some("ranking focus pack with Snap"),
+                ));
+            }
             let (roots, ledger) = resolve(target, state_dir, runtime, c).await?;
             let (pack, cost) = focused(&task, roots.clone(), runtime, &ledger, c).await?;
             sweep_cost = cost;

@@ -1,3 +1,6 @@
+use crate::activity::ActivitySource;
+use crate::activity::RequestActivityStart;
+use crate::activity::RequestCompletionSummary;
 use crate::cli::auth_helper;
 use crate::cli::output::CliOutput;
 use crate::cli::roots;
@@ -68,6 +71,18 @@ impl WarmArgs {
             return Ok(CliOutput::facet(report));
         }
         let runtime = auth_helper::runtime(self.login, c).await?;
-        Ok(CliOutput::facet(warm(request, &runtime, c).await?))
+        let start = RequestActivityStart::for_target(
+            ActivitySource::Cli,
+            "warm",
+            &request.target,
+            None,
+            Some("savant_ram"),
+        );
+        let report =
+            auth_helper::run_tracked(start, c, RequestCompletionSummary::from_warm, || {
+                warm(request, &runtime, c)
+            })
+            .await?;
+        Ok(CliOutput::facet(report))
     }
 }

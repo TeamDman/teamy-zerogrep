@@ -11,7 +11,10 @@ use super::primitive_runner;
 use super::route;
 use super::sweep;
 use crate::subq::SubqError;
+use crate::subq::SubqProgressEvent;
 use crate::subq::SubqRuntime;
+use crate::subq::emit_subq_progress;
+use crate::subq::has_subq_progress_observer;
 use crate::verify::LocalMatch;
 use crate::verify::RouteInfo;
 use crate::verify::extract_literal;
@@ -136,6 +139,13 @@ pub async fn ask(
         state_dir: request.state_dir.clone(),
     };
     let mut info = route(routing.clone(), runtime, c).await?.route;
+    if has_subq_progress_observer() {
+        emit_subq_progress(SubqProgressEvent::phase(
+            "preparing-snapshot",
+            Some(info.route.as_str()),
+            Some(format!("routed to {}", info.route)),
+        ));
+    }
     while matches!(info.route.as_str(), "local_rg" | "ast_grep") {
         let matches = search(&request, info.route == "ast_grep", runtime, c).await?;
         if !matches.is_empty() {

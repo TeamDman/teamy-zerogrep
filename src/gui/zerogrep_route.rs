@@ -100,7 +100,8 @@ impl ZeroGrepRoute {
 
         match stripped {
             "home" | "overview" | "daemon" | "daemon status" | "status" => Some(Self::Home),
-            "activity" | "queries" | "live" | "jobs" => Some(Self::Activity),
+            "activity" | "diagnostics" | "live-activity" | "telemetry" | "queries" | "live"
+            | "jobs" => Some(Self::Activity),
             "workspaces" | "workspace" | "roots" | "repos" => Some(Self::Workspaces),
             _ => {
                 if let Some(id) = stripped

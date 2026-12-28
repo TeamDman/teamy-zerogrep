@@ -43,7 +43,7 @@ use std::time::Instant;
 use teamy_cancellation::CancellationToken;
 
 const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Native `eframe` shell window observing a live in-process `DaemonState` via `cloud_terrastodon_ui_shell`.
 pub struct ZeroGrepShellApp {
@@ -182,6 +182,10 @@ impl ZeroGrepShellApp {
                     let _ = self.state.cancel_active_query(id);
                     self.refresh_snapshot();
                 }
+                ZeroGrepViewAction::PruneStaleActivity => {
+                    let _ = self.state.prune_stale_activity();
+                    self.refresh_snapshot();
+                }
                 ZeroGrepViewAction::RefreshNow => {
                     self.refresh_snapshot();
                 }
@@ -191,10 +195,11 @@ impl ZeroGrepShellApp {
 
     fn sync_snapshot_and_repaint(&mut self, ctx: &Context) {
         let current_rev = self.state.activity().revision();
-        let interval = if self.snapshot.active_queries.is_empty() {
-            IDLE_POLL_INTERVAL
-        } else {
+        let has_active = !self.snapshot.live_activity.active.is_empty();
+        let interval = if has_active {
             LIVE_POLL_INTERVAL
+        } else {
+            IDLE_POLL_INTERVAL
         };
         if current_rev != self.last_activity_revision || self.last_snapshot_at.elapsed() >= interval
         {
@@ -272,10 +277,11 @@ impl PortalShellHost<ZeroGrepRoute> for ZeroGrepShellApp {
         match route {
             ZeroGrepRoute::Home => Cow::Borrowed("Home"),
             ZeroGrepRoute::Activity => {
-                if self.snapshot.active_queries.is_empty() {
-                    Cow::Borrowed("Activity")
+                let count = self.snapshot.live_activity.active.len();
+                if count == 0 {
+                    Cow::Borrowed("Live Activity")
                 } else {
-                    Cow::Owned(format!("Activity ({})", self.snapshot.active_queries.len()))
+                    Cow::Owned(format!("Live Activity ({count})"))
                 }
             }
             ZeroGrepRoute::Sessions => Cow::Borrowed("Sessions"),
@@ -342,10 +348,11 @@ impl PortalShellHost<ZeroGrepRoute> for ZeroGrepShellApp {
             .tabs
             .iter_in_pane(pane)
             .find_map(|(_, tab, is_active)| is_active.then_some(tab.target()));
-        let activity_label = if self.snapshot.active_queries.is_empty() {
-            "Activity".to_owned()
+        let active_count = self.snapshot.live_activity.active.len();
+        let activity_label = if active_count == 0 {
+            "Live Activity".to_owned()
         } else {
-            format!("Activity ({})", self.snapshot.active_queries.len())
+            format!("Live Activity ({active_count})")
         };
         let sessions_label = if self.snapshot.sessions.is_empty() {
             "Sessions".to_owned()
@@ -452,13 +459,18 @@ impl PortalShellHost<ZeroGrepRoute> for ZeroGrepShellApp {
         _window: PortalWindowId,
         _pane: Option<PortalPaneId>,
     ) {
-        let active_count = self.snapshot.active_queries.len();
-        let active_text = if active_count == 0 {
+        let alive_count = self.snapshot.live_activity.alive_active_count();
+        let stale_count = self.snapshot.live_activity.stale_active_count();
+        let active_text = if alive_count == 0 && stale_count == 0 {
             "Idle".to_owned()
-        } else if active_count == 1 {
-            "1 active query".to_owned()
+        } else if stale_count == 0 {
+            if alive_count == 1 {
+                "1 active query".to_owned()
+            } else {
+                format!("{alive_count} active queries")
+            }
         } else {
-            format!("{active_count} active queries")
+            format!("{alive_count} active · {stale_count} stale")
         };
         let link = ui.link(active_text);
         if let Some(open) =
@@ -571,12 +583,17 @@ mod tests {
             query_id,
             SubqProgressEvent {
                 phase: "streaming".to_owned(),
+                route: Some("savant_ram".to_owned()),
+                phase_detail: Some("receiving streamed tokens".to_owned()),
                 model: Some("subq/savant-1.5".to_owned()),
                 endpoint: Some("https://api.subq.ai/v1/chat/completions".to_owned()),
                 tag: Some("brief".to_owned()),
                 attempt: 1,
                 received_headers: true,
+                sse_activity: true,
                 est_input_tokens: 42_000,
+                chunks_delta: 6,
+                bytes_delta: 2_048,
                 reasoning_chars: 300,
                 content_chars: 120,
                 ttft_s: Some(0.8),
@@ -699,6 +716,135 @@ mod tests {
         assert!(split_text.contains("demo-repo"), "{split_text}");
         assert!(split_text.contains("Group by · None"), "{split_text}");
         assert!(split_text.contains("+ Add filter"), "{split_text}");
+        Ok(())
+    }
+
+    fn seed_external_activity_records(state: &DaemonState) -> eyre::Result<()> {
+        use crate::activity::ActivitySource;
+        use crate::activity::RequestActivityRecord;
+        use crate::activity::RequestPhase;
+        use crate::credentials::AuthSessionStore;
+
+        let now_ms = AuthSessionStore::now_unix_ms();
+
+        let mut live_mcp = RequestActivityRecord::new_active(
+            "mcp-live-1".into(),
+            ActivitySource::Mcp,
+            "surgical_brief",
+            Some(SessionId::new("teamy-ui-core")?),
+            "teamy-ui-core · trace layout",
+            now_ms.saturating_sub(42_000),
+        );
+        live_mcp.phase = RequestPhase::WaitingForFirstToken;
+        live_mcp.phase_detail = Some("SSE keepalive while waiting for first token".into());
+        live_mcp.route = Some("savant_ram".into());
+        live_mcp.model = Some("subq-savant-1.5".into());
+        live_mcp.first_token_wait_started_unix_ms = Some(now_ms.saturating_sub(40_000));
+        live_mcp.first_token_timeout_ms = Some(300_000);
+        live_mcp.last_heartbeat_unix_ms = now_ms.saturating_sub(1_200);
+        live_mcp.last_sse_activity_unix_ms = Some(now_ms.saturating_sub(1_500));
+        live_mcp.est_input_tokens = 3_060_000;
+        live_mcp.bytes_received = 512;
+        state.activity_store().write_active(&live_mcp);
+
+        let mut stale_cli = RequestActivityRecord::new_active(
+            "cli-stale-1".into(),
+            ActivitySource::Cli,
+            "warm",
+            None,
+            "stale-repo",
+            now_ms.saturating_sub(90_000),
+        );
+        stale_cli.pid = 0;
+        stale_cli.elapsed_ms = 12_000;
+        stale_cli.last_heartbeat_unix_ms = now_ms.saturating_sub(78_000);
+        state.activity_store().write_active(&stale_cli);
+
+        let mut ok_rec = RequestActivityRecord::new_active(
+            "done-ok-1".into(),
+            ActivitySource::Mcp,
+            "surgical_brief",
+            Some(SessionId::new("teamy-ui-apps")?),
+            "teamy-ui-apps · inspect shell",
+            now_ms.saturating_sub(200_000),
+        );
+        ok_rec.phase = RequestPhase::Completed;
+        ok_rec.route = Some("savant_ram".into());
+        ok_rec.elapsed_ms = 12_400;
+        ok_rec.finished_at_unix_ms = Some(now_ms.saturating_sub(187_600));
+        ok_rec.repo_tokens_read = Some(200_000);
+        ok_rec.cached_tokens = Some(180_000);
+        ok_rec.compressed_output_tokens = Some(2_000);
+        ok_rec.cost_usd = Some(0.0082);
+        ok_rec.recompute_ratios();
+        state.activity_store().finish_record(&ok_rec);
+
+        let mut timeout_rec = RequestActivityRecord::new_active(
+            "done-timeout-1".into(),
+            ActivitySource::Mcp,
+            "smart_query",
+            Some(SessionId::new("teamy-ui-core")?),
+            "teamy-ui-core · analyze core",
+            now_ms.saturating_sub(120_000),
+        );
+        timeout_rec.phase = RequestPhase::TimedOut;
+        timeout_rec.route = Some("savant_ram".into());
+        timeout_rec.elapsed_ms = 186_400;
+        timeout_rec.finished_at_unix_ms = Some(now_ms.saturating_sub(60_000));
+        timeout_rec.error_reason =
+            Some("Savant opened stream without sending tokens within 180.0s".into());
+        state.activity_store().finish_record(&timeout_rec);
+        Ok(())
+    }
+
+    #[test]
+    fn live_activity_view_renders_external_mcp_wait_sse_stale_pid_and_recent_history()
+    -> eyre::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = AppHome(temp.path().join("home"));
+        let cache = CacheHome(temp.path().join("cache"));
+        let state = Arc::new(DaemonState::new(
+            home,
+            cache,
+            None,
+            &AppConfig::default(),
+            "diag-instance".to_owned(),
+        )?);
+        seed_external_activity_records(&state)?;
+
+        let (_tx, rx) = mpsc::channel();
+        let visible = Arc::new(AtomicBool::new(true));
+        let mut app = ZeroGrepShellApp::new(
+            Arc::clone(&state),
+            CancellationToken::new(),
+            rx,
+            visible,
+            Some(ZeroGrepRoute::Activity),
+        );
+        let ctx = Context::default();
+
+        let text = render_frame(&ctx, &mut app);
+        assert!(text.contains("Live Activity & Diagnostics"), "{text}");
+        assert!(text.contains("In-flight queries (2)"), "{text}");
+        assert!(text.contains("WAIT TTFT"), "{text}");
+        assert!(text.contains("surgical_brief"), "{text}");
+        assert!(text.contains("first-token wait:"), "{text}");
+        assert!(text.contains("SSE "), "{text}");
+        assert!(text.contains("Stale (PID exited)"), "{text}");
+        assert!(text.contains("Prune stale (1)"), "{text}");
+        assert!(text.contains("TIMED OUT"), "{text}");
+        assert!(text.contains("90.0%"), "{text}");
+        assert!(text.contains("100.0×"), "{text}");
+        assert!(text.contains("$0.0082"), "{text}");
+
+        assert_eq!(state.prune_stale_activity(), 1);
+        app.refresh_snapshot();
+        let after_prune = render_frame(&ctx, &mut app);
+        assert!(
+            after_prune.contains("In-flight queries (1)"),
+            "{after_prune}"
+        );
+        assert!(!after_prune.contains("Stale (PID exited)"), "{after_prune}");
         Ok(())
     }
 }

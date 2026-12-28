@@ -15,6 +15,12 @@ use super::constant_time_eq;
 use super::read_frame;
 use super::read_magic;
 use super::write_frame;
+use crate::activity::ActivitySource;
+use crate::activity::DaemonActivityLink;
+use crate::activity::RequestActivityHandle;
+use crate::activity::RequestActivityStart;
+use crate::activity::RequestCompletionSummary;
+use crate::activity::RequestPhase;
 use crate::config::AppConfig;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
@@ -391,13 +397,25 @@ async fn run_authenticated_request(
     ))
     .then(|| InFlightGuard::acquire(&state, &drained));
     let request_token = CancellationToken::new();
-    let activity_id = envelope.operation.tracks_activity().then(|| {
-        state.activity.begin(
+    let activity_handle = envelope.operation.tracks_activity().then(|| {
+        let query_id = state.activity.begin(
             envelope.operation.label(),
             envelope.operation.session_id_hint(),
             envelope.operation.target_summary(),
             request_token.clone(),
-        )
+        );
+        let handle = RequestActivityHandle::start(
+            Arc::clone(&state.activity_store),
+            RequestActivityStart::for_daemon_operation(ActivitySource::Daemon, &envelope.operation),
+            Some(DaemonActivityLink {
+                tracker: Arc::clone(&state.activity),
+                query_id,
+            }),
+        );
+        state
+            .activity
+            .set_request_id(query_id, handle.request_id().to_owned());
+        handle
     });
     let cancel_bridge = {
         let shutdown = shutdown.clone();
@@ -432,8 +450,10 @@ async fn run_authenticated_request(
     let operation = envelope.operation;
     let auth_policy = envelope.auth_policy;
     let exec_state = Arc::clone(&state);
-    let progress_activity = Arc::clone(&state.activity);
     let exec_token = request_token.clone();
+    let progress_sink = activity_handle
+        .as_ref()
+        .map(RequestActivityHandle::progress_sink);
     let operation_handle = tokio::spawn(async move {
         let run = async move {
             exec_token
@@ -444,8 +464,7 @@ async fn run_authenticated_request(
                 })
                 .await
         };
-        if let Some(id) = activity_id {
-            let sink = progress_activity.progress_sink(id);
+        if let Some(sink) = progress_sink {
             with_subq_progress_observer(sink, run).await
         } else {
             run.await
@@ -461,7 +480,7 @@ async fn run_authenticated_request(
     }
 
     let response_frame =
-        finish_authenticated_request(operation_handle.await, &state, &request_token, activity_id);
+        finish_authenticated_request(operation_handle.await, &request_token, activity_handle);
 
     cancel_bridge.abort();
     // Release the in-flight slot before sending the terminal frame so a client that immediately
@@ -474,35 +493,30 @@ async fn run_authenticated_request(
 
 fn finish_authenticated_request(
     outcome: Result<eyre::Result<DaemonReply>, tokio::task::JoinError>,
-    state: &DaemonState,
     request_token: &CancellationToken,
-    activity_id: Option<u64>,
+    activity_handle: Option<RequestActivityHandle>,
 ) -> DaemonServerFrame {
     match outcome {
         Ok(Ok(reply)) => {
-            if let Some(id) = activity_id {
-                state.activity.finish(id, true, false, None);
+            if let Some(handle) = activity_handle {
+                handle.finish_ok(RequestCompletionSummary::from_daemon_reply(&reply));
             }
             DaemonServerFrame::Ok(Box::new(reply))
         }
         Ok(Err(error)) => {
             let daemon_error = DaemonError::from_report(&error);
-            if let Some(id) = activity_id {
+            if let Some(handle) = activity_handle {
                 let cancelled =
                     daemon_error.kind == DaemonErrorKind::Cancelled || request_token.is_cancelled();
-                state
-                    .activity
-                    .finish(id, false, cancelled, Some(daemon_error.message.clone()));
+                handle.finish_err(&error, cancelled);
             }
             DaemonServerFrame::Err(daemon_error)
         }
         Err(join_error) => {
             tracing::error!(%join_error, "daemon request worker task panicked");
             let message = format!("daemon request worker failed: {join_error}");
-            if let Some(id) = activity_id {
-                state
-                    .activity
-                    .finish(id, false, false, Some(message.clone()));
+            if let Some(mut handle) = activity_handle {
+                handle.finish_terminal(RequestPhase::Failed, Some(message.clone()));
             }
             DaemonServerFrame::Err(DaemonError::new(DaemonErrorKind::OperationFailed, message))
         }

@@ -72,6 +72,12 @@ impl AppConfig {
             v.request_timeout_secs > 0,
             "request_timeout_secs must be positive"
         );
+        if let Some(first_token_secs) = v.first_token_timeout_secs {
+            ensure!(
+                first_token_secs > 0,
+                "first_token_timeout_secs must be positive"
+            );
+        }
         ensure!(v.max_input_tpm > 0, "max_input_tpm must be positive");
         for (field, value) in [
             ("broker_account", &mut v.credential.broker_account),
@@ -184,6 +190,41 @@ impl AppConfig {
             *value = "[redacted]".into();
         }
         RedactedAppConfig { values }
+    }
+
+    /// Resolve the effective first-token / stream-stall timeout in seconds.
+    ///
+    /// Precedence:
+    /// 1. `TEAMY_ZEROGREP_FIRST_TOKEN_TIMEOUT_SECS` environment variable, when set.
+    /// 2. `config.json` `first_token_timeout_secs`, when configured.
+    /// 3. [`crate::subq::DEFAULT_FIRST_TOKEN_TIMEOUT_SECS`] (300s).
+    ///
+    /// # Errors
+    /// Fails if `TEAMY_ZEROGREP_FIRST_TOKEN_TIMEOUT_SECS` is non-numeric or zero, or if the
+    /// configured value is zero.
+    pub fn effective_first_token_timeout_secs(&self) -> eyre::Result<u64> {
+        if let Some(raw) = std::env::var_os(crate::subq::FIRST_TOKEN_TIMEOUT_ENV_VAR) {
+            let text = raw.to_string_lossy();
+            let parsed = text.trim().parse::<u64>().wrap_err_with(|| {
+                format!(
+                    "{} must be a positive integer number of seconds, got {:?}",
+                    crate::subq::FIRST_TOKEN_TIMEOUT_ENV_VAR,
+                    text.as_ref()
+                )
+            })?;
+            ensure!(
+                parsed > 0,
+                "{} must be positive",
+                crate::subq::FIRST_TOKEN_TIMEOUT_ENV_VAR
+            );
+            return Ok(parsed);
+        }
+        let secs = self
+            .values
+            .first_token_timeout_secs
+            .unwrap_or(crate::subq::DEFAULT_FIRST_TOKEN_TIMEOUT_SECS);
+        ensure!(secs > 0, "first_token_timeout_secs must be positive");
+        Ok(secs)
     }
 }
 

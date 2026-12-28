@@ -19,7 +19,10 @@ use crate::subq::SavantClient;
 use crate::subq::SavantRequest;
 use crate::subq::SavantResult;
 use crate::subq::SubqError;
+use crate::subq::SubqProgressEvent;
 use crate::subq::SubqRuntime;
+use crate::subq::emit_subq_progress;
+use crate::subq::has_subq_progress_observer;
 use crate::subq::json_schema_format;
 use futures_util::StreamExt;
 use futures_util::stream;
@@ -194,6 +197,13 @@ pub async fn sweep(
     let start = Instant::now();
     let (roots, ledger) =
         analysis_target::resolve(request.target, request.state_dir, runtime, c).await?;
+    if has_subq_progress_observer() {
+        emit_subq_progress(SubqProgressEvent::phase(
+            "preparing-snapshot",
+            Some("snap"),
+            Some("scanning repository functions"),
+        ));
+    }
     let scope = c.clone();
     let view = spawn_blocking(move || {
         let mut view = RepoView::scan(&roots, DEFAULT_MAX_DATA_FILE_BYTES, &scope)?;

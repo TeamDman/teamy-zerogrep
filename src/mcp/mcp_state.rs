@@ -1,5 +1,6 @@
 use super::SessionRuntime;
 use super::ToolArguments;
+use crate::activity::ActivityStore;
 use crate::config::AppConfig;
 use crate::credentials::AuthSessionStore;
 use crate::credentials::AuthStatusReport;
@@ -16,6 +17,7 @@ use crate::domain::SessionTarget;
 use crate::operations;
 use crate::operations::SessionReport;
 use crate::operations::SessionRequest;
+use crate::paths::ActivityHome;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::session::SessionStore;
@@ -37,6 +39,7 @@ pub struct McpState {
     pub(super) state_dir: Option<PathBuf>,
     pub(super) daemon_routing: DaemonRoutingMode,
     pub(super) runtime: Arc<SubqRuntime>,
+    pub(super) activity_store: Arc<ActivityStore>,
     sessions: RwLock<HashMap<SessionId, Arc<Mutex<SessionRuntime>>>>,
 }
 
@@ -66,6 +69,7 @@ impl McpState {
     ) -> eyre::Result<Self> {
         let auth = Arc::new(AuthSessionStore::default());
         let runtime = Arc::new(SubqRuntime::from_config(config, &cache_home, auth)?);
+        let activity_store = Arc::new(ActivityStore::new(ActivityHome::for_app_home(&app_home)));
         Ok(Self {
             config: config.clone(),
             app_home,
@@ -73,6 +77,7 @@ impl McpState {
             state_dir,
             daemon_routing: DaemonRoutingMode::Auto,
             runtime,
+            activity_store,
             sessions: RwLock::default(),
         })
     }

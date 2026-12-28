@@ -1,3 +1,6 @@
+use crate::activity::ActivitySource;
+use crate::activity::RequestActivityStart;
+use crate::activity::RequestCompletionSummary;
 use crate::cli::analysis_args;
 use crate::cli::analysis_args::AnalysisArgs;
 use crate::cli::auth_helper;
@@ -63,6 +66,17 @@ impl AskArgs {
             return Ok(CliOutput::facet(*report));
         }
         let runtime = auth_helper::runtime(self.login, c).await?;
-        Ok(CliOutput::facet(ask(request, &runtime, c).await?))
+        let start = RequestActivityStart::for_target(
+            ActivitySource::Cli,
+            "smart_query",
+            &request.target,
+            Some(&request.task),
+            None,
+        );
+        let report = auth_helper::run_tracked(start, c, RequestCompletionSummary::from_ask, || {
+            ask(request, &runtime, c)
+        })
+        .await?;
+        Ok(CliOutput::facet(report))
     }
 }

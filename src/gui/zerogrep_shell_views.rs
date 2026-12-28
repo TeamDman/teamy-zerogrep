@@ -6,8 +6,11 @@ use super::zerogrep_session_row::ZeroGrepSessionRow;
 use super::zerogrep_session_row_details::ZeroGrepSessionRowDetails;
 use super::zerogrep_workspace_row::ZeroGrepWorkspaceRow;
 use super::zerogrep_workspace_row_details::ZeroGrepWorkspaceRowDetails;
-use crate::daemon::DaemonActiveQuery;
-use crate::daemon::DaemonCompletedQuery;
+use crate::activity::ObservedActiveRequest;
+use crate::activity::ProcessLiveness;
+use crate::activity::RequestActivityRecord;
+use crate::activity::RequestPhase;
+use crate::activity::format_compact_bytes;
 use crate::daemon::DaemonObservabilitySnapshot;
 use crate::daemon::DaemonSessionOverview;
 use cloud_terrastodon_ui_shell::reflected_table::ReflectedTable;
@@ -35,6 +38,7 @@ use std::collections::HashMap;
 pub enum ZeroGrepViewAction {
     Open(ShellTabOpen<ZeroGrepRoute>),
     CancelQuery(u64),
+    PruneStaleActivity,
     RefreshNow,
 }
 
@@ -72,10 +76,10 @@ pub fn show_home(
                 ui.horizontal(|ui| {
                     ui.strong(format!(
                         "Active queries ({})",
-                        snapshot.active_queries.len()
+                        snapshot.live_activity.active.len()
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let link = ui.link("Open Activity");
+                        let link = ui.link("Open Live Activity");
                         if let Some(open) = ShellTabOpen::from_navigation_response(&link, || {
                             ZeroGrepRoute::Activity
                         }) {
@@ -84,11 +88,11 @@ pub fn show_home(
                     });
                 });
                 ui.add_space(4.0);
-                if snapshot.active_queries.is_empty() {
+                if snapshot.live_activity.active.is_empty() {
                     ui.weak("Idle — no in-flight queries.");
                 } else {
-                    for query in snapshot.active_queries.iter().take(4) {
-                        if let Some(next) = show_active_query_row(ui, query) {
+                    for entry in snapshot.live_activity.active.iter().take(4) {
+                        if let Some(next) = show_active_request_card(ui, entry) {
                             action = Some(next);
                         }
                     }
@@ -135,9 +139,10 @@ fn show_home_runtime_card(ui: &mut Ui, snapshot: &DaemonObservabilitySnapshot) {
             ui.label(format!("Snap: {}", snapshot.snap_model));
             ui.separator();
             ui.label(format!(
-                "Context budget: {} tok · TPM limit: {} · Calibration: {:.3}x ({})",
+                "Context budget: {} tok · TPM limit: {} · First-token timeout: {}s · Calibration: {:.3}x ({})",
                 format_tokens(snapshot.max_context_tokens),
                 format_tokens(snapshot.max_input_tpm),
+                snapshot.first_token_timeout_secs,
                 snapshot.calibration_multiplier,
                 snapshot.calibration_source,
             ));
@@ -192,41 +197,72 @@ fn show_home_sessions_card(
     action
 }
 
-/// Render the `Activity` view showing live in-flight queries and a reflected table of recent queries.
+/// Render the `Live Activity & Diagnostics` view showing cross-process in-flight request cards
+/// (daemon, MCP, CLI, CTMP) and a reflected history table of completed, timed-out, cancelled, and
+/// failed requests.
 pub fn show_activity(
     ui: &mut Ui,
     snapshot: &DaemonObservabilitySnapshot,
 ) -> Option<ZeroGrepViewAction> {
     let mut action = None;
+    let activity = &snapshot.live_activity;
+    let stale_count = activity.stale_active_count();
+    let cadence_label = if activity.active.is_empty() {
+        "Auto-refresh 2s (idle)"
+    } else {
+        "Auto-refresh 500ms (live)"
+    };
+
     ui.horizontal(|ui| {
-        ui.heading("Activity");
+        ui.heading("Live Activity & Diagnostics");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Refresh").clicked() {
                 action = Some(ZeroGrepViewAction::RefreshNow);
             }
+            if stale_count > 0 && ui.button(format!("Prune stale ({stale_count})")).clicked() {
+                action = Some(ZeroGrepViewAction::PruneStaleActivity);
+            }
         });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(cadence_label);
+        ui.separator();
+        ui.weak(format!(
+            "First-token budget: {}s",
+            snapshot.first_token_timeout_secs
+        ));
+        ui.separator();
+        ui.weak(format!("Telemetry: {}", activity.activity_dir.display()));
     });
     ui.add_space(6.0);
 
     section_card(ui, |ui| {
-        ui.strong(format!(
-            "In-flight queries ({})",
-            snapshot.active_queries.len()
-        ));
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("In-flight queries ({})", activity.active.len()));
+            if stale_count > 0 {
+                ui.separator();
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("{stale_count} stale (PID exited / expired heartbeat)"),
+                );
+            }
+        });
         ui.add_space(4.0);
-        if snapshot.active_queries.is_empty() {
-            ui.weak("No active queries running right now.");
+        if activity.active.is_empty() {
+            ui.weak("No active requests running across daemon, MCP, or CLI processes.");
         } else {
             ScrollArea::vertical()
                 .id_salt("zerogrep-active-queries")
-                .max_height(210.0)
+                .max_height(260.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for query in &snapshot.active_queries {
-                        if let Some(next) = show_active_query_row(ui, query) {
+                    for (idx, entry) in activity.active.iter().enumerate() {
+                        if idx > 0 {
+                            ui.separator();
+                        }
+                        if let Some(next) = show_active_request_card(ui, entry) {
                             action = Some(next);
                         }
-                        ui.separator();
                     }
                 });
         }
@@ -234,32 +270,32 @@ pub fn show_activity(
     ui.add_space(10.0);
 
     ui.strong(format!(
-        "Recent completed & failed queries ({})",
-        snapshot.recent_queries.len()
+        "Recent completed, timed-out & failed requests ({})",
+        activity.recent.len()
     ));
     ui.add_space(4.0);
-    if snapshot.recent_queries.is_empty() {
-        ui.weak("No completed queries recorded during this daemon run yet.");
+    if activity.recent.is_empty() {
+        ui.weak("No recent completed, timed-out, cancelled, or failed requests recorded yet.");
         return action;
     }
 
-    let rows: Vec<ZeroGrepCompletedQueryRow> = snapshot
-        .recent_queries
+    let rows: Vec<ZeroGrepCompletedQueryRow> = activity
+        .recent
         .iter()
-        .map(ZeroGrepCompletedQueryRow::from_completed)
+        .map(ZeroGrepCompletedQueryRow::from_record)
         .collect();
     let columns = recent_query_columns();
-    let mut details = ZeroGrepCompletedQueryDetails::new(&snapshot.recent_queries);
+    let mut details = ZeroGrepCompletedQueryDetails::new(&activity.recent);
     if let Some(open) = ReflectedTable::new("zerogrep-recent-queries", &columns)
         .without_selection()
         .with_result_count()
-        .with_search_hint("Search status, operation, session, model, target, or diagnostic")
-        .initially_sorted_by("id")
+        .with_search_hint("Search status, tool, source, route, session, model, target, or error")
+        .initially_sorted_by("finished_at")
         .initially_descending()
         .show_explorable_with_details(
             ui,
             &rows,
-            |row| Id::new(("zerogrep-recent-query", row.id)),
+            |row| Id::new(("zerogrep-recent-query", &row.request_id)),
             &mut HashMap::new(),
             |_| {},
             &mut details,
@@ -270,42 +306,59 @@ pub fn show_activity(
     action
 }
 
-fn recent_query_columns() -> [ReflectedTableColumn<ShellTabOpen<ZeroGrepRoute>>; 14] {
+fn recent_query_columns() -> [ReflectedTableColumn<ShellTabOpen<ZeroGrepRoute>>; 18] {
     [
         ReflectedTableColumn::new("Status", "status")
-            .with_width(96.0)
+            .with_width(82.0)
             .groupable(),
         ReflectedTableColumn::new("Finished", "finished_at")
             .with_key("finished_delta")
-            .with_width(96.0)
+            .with_width(82.0)
             .with_presentation(ReflectedValuePresentation::RelativeTime),
         ReflectedTableColumn::new("Timestamp", "finished_at")
             .with_key("finished_at")
-            .with_width(156.0)
+            .with_width(138.0)
             .with_presentation(ReflectedValuePresentation::LocalDateTime),
-        ReflectedTableColumn::new("Operation", "operation")
-            .with_width(112.0)
+        ReflectedTableColumn::new("Tool", "tool_name")
+            .with_width(110.0)
             .groupable(),
         ReflectedTableColumn::new("Session", "session_id")
-            .with_width(136.0)
+            .with_width(112.0)
             .groupable()
             .with_navigation(open_completed_query_session),
-        ReflectedTableColumn::new("Duration (ms)", "duration_ms").with_width(104.0),
-        ReflectedTableColumn::new("Diagnostic", "diagnostic").with_width(220.0),
-        ReflectedTableColumn::new("Target", "target_summary").with_width(200.0),
+        ReflectedTableColumn::new("Duration", "duration").with_width(68.0),
+        ReflectedTableColumn::new("Cache", "cached_pct").with_width(64.0),
+        ReflectedTableColumn::new("Ratio", "compression").with_width(66.0),
+        ReflectedTableColumn::new("Cost", "cost_usd").with_width(66.0),
+        ReflectedTableColumn::new("Error / Diagnostic", "error_reason").with_width(196.0),
+        ReflectedTableColumn::new("Source", "source")
+            .with_width(72.0)
+            .groupable()
+            .hidden_by_default(),
+        ReflectedTableColumn::new("Route", "route")
+            .with_width(104.0)
+            .groupable()
+            .hidden_by_default(),
+        ReflectedTableColumn::new("Repo tok", "repo_tokens_read")
+            .with_width(92.0)
+            .hidden_by_default(),
+        ReflectedTableColumn::new("Out tok", "compressed_output_tokens")
+            .with_width(88.0)
+            .hidden_by_default(),
+        ReflectedTableColumn::new("Duration (ms)", "duration_ms")
+            .with_width(104.0)
+            .hidden_by_default(),
         ReflectedTableColumn::new("Model", "model")
             .with_width(140.0)
-            .groupable(),
+            .groupable()
+            .hidden_by_default(),
         ReflectedTableColumn::new("Started", "started_at")
             .with_width(156.0)
             .with_presentation(ReflectedValuePresentation::LocalDateTime)
             .hidden_by_default(),
-        ReflectedTableColumn::new("Prompt tok", "prompt_tokens").with_width(96.0),
-        ReflectedTableColumn::new("Cached tok", "cached_tokens").with_width(96.0),
-        ReflectedTableColumn::new("Completion tok", "completion_tokens")
-            .with_width(104.0)
+        ReflectedTableColumn::new("Target", "target_summary")
+            .with_width(200.0)
             .hidden_by_default(),
-        ReflectedTableColumn::new("ID", "id").with_width(64.0),
     ]
 }
 
@@ -536,20 +589,23 @@ fn show_session_activity_card(
 ) -> Option<ZeroGrepViewAction> {
     let mut action = None;
     let session_active: Vec<_> = snapshot
-        .active_queries
+        .live_activity
+        .active
         .iter()
-        .filter(|query| {
-            query
+        .filter(|entry| {
+            entry
+                .record
                 .session_id
                 .as_ref()
                 .is_some_and(|id| id.as_str() == session_id)
         })
         .collect();
     let session_recent: Vec<_> = snapshot
-        .recent_queries
+        .live_activity
+        .recent
         .iter()
-        .filter(|query| {
-            query
+        .filter(|record| {
+            record
                 .session_id
                 .as_ref()
                 .is_some_and(|id| id.as_str() == session_id)
@@ -564,15 +620,17 @@ fn show_session_activity_card(
         ));
         ui.add_space(4.0);
         if session_active.is_empty() && session_recent.is_empty() {
-            ui.weak("No queries recorded for this session in the current daemon run.");
+            ui.weak("No queries recorded for this session yet.");
         }
-        for query in session_active {
-            if let Some(next) = show_active_query_row(ui, query) {
+        for entry in session_active {
+            if let Some(next) = show_active_request_card(ui, entry) {
                 action = Some(next);
             }
         }
-        for query in session_recent {
-            if let Some(next) = show_completed_query_row(ui, query, snapshot.captured_at_unix_ms) {
+        for record in session_recent {
+            if let Some(next) =
+                show_completed_request_row(ui, record, snapshot.live_activity.captured_at_unix_ms)
+            {
                 action = Some(next);
             }
         }
@@ -664,12 +722,35 @@ fn open_workspace_primary_session(row: ReflectedValue<'_>) -> Option<ShellTabOpe
     )))
 }
 
-fn show_active_query_row(ui: &mut Ui, query: &DaemonActiveQuery) -> Option<ZeroGrepViewAction> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "Renders one cohesive live active-request card with phase badge, liveness, SSE activity, wait countdown, and streaming metrics"
+)]
+fn show_active_request_card(
+    ui: &mut Ui,
+    entry: &ObservedActiveRequest,
+) -> Option<ZeroGrepViewAction> {
     let mut action = None;
+    let record = &entry.record;
+    let phase_color = if entry.liveness.is_stale() {
+        ui.visuals().error_fg_color
+    } else {
+        match record.phase {
+            RequestPhase::Streaming => status_ok_color(ui),
+            RequestPhase::WaitingForFirstToken => ui.visuals().warn_fg_color,
+            _ => ui.visuals().hyperlink_color,
+        }
+    };
+    let phase_badge = if entry.liveness.is_stale() {
+        "STALE"
+    } else {
+        record.phase.badge()
+    };
+
     ui.horizontal_wrapped(|ui| {
-        ui.strong(format!("#{} {}", query.id, query.operation));
-        ui.colored_label(ui.visuals().hyperlink_color, &query.phase);
-        if let Some(session_id) = &query.session_id {
+        ui.colored_label(phase_color, RichText::new(phase_badge).strong());
+        ui.strong(&record.tool_name);
+        if let Some(session_id) = &record.session_id {
             let link = ui.link(session_id.as_str());
             if let Some(open) = ShellTabOpen::from_navigation_response(&link, || {
                 ZeroGrepRoute::Session(session_id.as_str().to_owned())
@@ -677,64 +758,142 @@ fn show_active_query_row(ui: &mut Ui, query: &DaemonActiveQuery) -> Option<ZeroG
                 action = Some(ZeroGrepViewAction::Open(open));
             }
         }
-        if let Some(model) = &query.model {
+        if let Some(route) = &record.route {
+            ui.monospace(route);
+        }
+        ui.weak(format!("[{} · PID {}]", record.source.label(), record.pid));
+        if let Some(model) = &record.model {
             ui.weak(model);
         }
         ui.weak(format!(
             "elapsed {} · attempt {}",
-            format_duration_ms(query.elapsed_ms),
-            query.attempt
+            format_duration_ms(entry.live_elapsed_ms),
+            record.attempt
         ));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = if query.cancelling {
-                "Cancelling…"
-            } else {
-                "Cancel"
-            };
-            if ui
-                .add_enabled(!query.cancelling, Button::new(label))
-                .clicked()
-            {
-                action = Some(ZeroGrepViewAction::CancelQuery(query.id));
-            }
-        });
+        if entry.cancellable_in_daemon
+            && let Some(daemon_id) = record.daemon_query_id
+        {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if record.cancelling {
+                    "Cancelling…"
+                } else {
+                    "Cancel"
+                };
+                if ui
+                    .add_enabled(!record.cancelling, Button::new(label))
+                    .clicked()
+                {
+                    action = Some(ZeroGrepViewAction::CancelQuery(daemon_id));
+                }
+            });
+        }
     });
-    if !query.target_summary.is_empty() {
-        ui.weak(&query.target_summary);
-    }
+
     ui.horizontal_wrapped(|ui| {
-        if query.est_input_tokens > 0 {
+        let liveness_color = match entry.liveness {
+            ProcessLiveness::Alive => status_ok_color(ui),
+            ProcessLiveness::StalePidExited => ui.visuals().error_fg_color,
+            ProcessLiveness::StaleHeartbeatExpired => ui.visuals().warn_fg_color,
+        };
+        ui.colored_label(liveness_color, entry.liveness_summary());
+        ui.separator();
+        ui.weak(record.phase.subtitle());
+        if let Some(detail) = &record.phase_detail {
+            ui.weak(format!("({detail})"));
+        }
+        if let Some(sse_age_ms) = entry.last_sse_age_ms {
+            ui.separator();
+            ui.label(format!("SSE {} ago", format_duration_ms(sse_age_ms)));
+        } else if matches!(
+            record.phase,
+            RequestPhase::WaitingForFirstToken | RequestPhase::SendingRequest
+        ) {
+            ui.separator();
+            ui.weak("no SSE bytes yet");
+        }
+    });
+
+    if !record.target_summary.is_empty() {
+        ui.weak(&record.target_summary);
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        if record.est_input_tokens > 0 {
             ui.label(format!(
                 "est input {} tok",
-                format_tokens(query.est_input_tokens as u64)
+                format_tokens(record.est_input_tokens as u64)
             ));
         }
-        if query.reasoning_chars > 0 || query.content_chars > 0 {
+        if record.chunks_received > 0 || record.bytes_received > 0 {
+            ui.label(format!(
+                "{} chunks · {}",
+                record.chunks_received,
+                format_compact_bytes(record.bytes_received)
+            ));
+        }
+        if record.reasoning_chars > 0 || record.content_chars > 0 {
             ui.label(format!(
                 "streamed {} reasoning / {} content chars",
-                query.reasoning_chars, query.content_chars
+                record.reasoning_chars, record.content_chars
             ));
         }
-        if let Some(ttft_ms) = query.ttft_ms {
+        if let Some(tps) = record.tokens_per_sec
+            && tps > 0.0
+        {
+            ui.label(format!("~{tps:.1} tok/s"));
+        }
+        if let Some(ttft_ms) = record.ttft_ms {
             ui.label(format!("TTFT {}", format_duration_ms(ttft_ms)));
         }
-        if let Some(endpoint) = &query.endpoint {
+        if let Some(endpoint) = &record.endpoint {
             ui.weak(endpoint);
         }
     });
-    if let (Some(deadline_s), Some(remaining_ms)) =
-        (query.stall_deadline_s, query.stall_remaining_ms)
-        && deadline_s > 0.0
+
+    if record.ttft_ms.is_none()
+        && let (Some(wait_ms), Some(timeout_ms)) = (
+            entry.live_first_token_wait_ms,
+            record.first_token_timeout_ms,
+        )
+        && timeout_ms > 0
     {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_precision_loss,
             reason = "progress bar ratio only requires f32 precision"
         )]
-        let remaining_ratio = ((remaining_ms as f64 / 1000.0) / deadline_s).clamp(0.0, 1.0) as f32;
+        let wait_ratio = (wait_ms as f64 / timeout_ms as f64).clamp(0.0, 1.0) as f32;
+        let remaining_ms = timeout_ms.saturating_sub(wait_ms);
+        ui.add(
+            ProgressBar::new(wait_ratio)
+                .desired_width(340.0)
+                .text(format!(
+                    "first-token wait: {} / {} ({} left)",
+                    format_duration_ms(wait_ms),
+                    format_duration_ms(timeout_ms),
+                    format_duration_ms(remaining_ms),
+                )),
+        );
+    }
+
+    if let (Some(deadline_ms), Some(remaining_ms)) =
+        (record.stall_deadline_ms, record.stall_remaining_ms)
+        && deadline_ms > 0
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_precision_loss,
+            reason = "progress bar ratio only requires f32 precision"
+        )]
+        let remaining_ratio = (remaining_ms as f64 / deadline_ms as f64).clamp(0.0, 1.0) as f32;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "whole-second stall watchdog display label"
+        )]
+        let deadline_s = deadline_ms as f64 / 1000.0;
         ui.add(
             ProgressBar::new(remaining_ratio)
-                .desired_width(280.0)
+                .desired_width(300.0)
                 .text(format!(
                     "stall watchdog: {} left of {:.0}s",
                     format_duration_ms(remaining_ms),
@@ -742,26 +901,26 @@ fn show_active_query_row(ui: &mut Ui, query: &DaemonActiveQuery) -> Option<ZeroG
                 )),
         );
     }
+
     action
 }
 
-fn show_completed_query_row(
+fn show_completed_request_row(
     ui: &mut Ui,
-    query: &DaemonCompletedQuery,
+    record: &RequestActivityRecord,
     captured_at_unix_ms: u64,
 ) -> Option<ZeroGrepViewAction> {
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
-        let (badge, color) = if query.succeeded {
-            ("OK", status_ok_color(ui))
-        } else if query.cancelled {
-            ("CANCELLED", ui.visuals().warn_fg_color)
-        } else {
-            ("FAILED", ui.visuals().error_fg_color)
+        let color = match record.phase {
+            RequestPhase::Completed => status_ok_color(ui),
+            RequestPhase::Cancelled => ui.visuals().warn_fg_color,
+            _ => ui.visuals().error_fg_color,
         };
-        ui.colored_label(color, RichText::new(badge).strong());
-        ui.strong(format!("#{} {}", query.id, query.operation));
-        if let Some(session_id) = &query.session_id {
+        ui.colored_label(color, RichText::new(record.phase.badge()).strong());
+        ui.strong(&record.tool_name);
+        ui.weak(format!("[{}]", record.source.label()));
+        if let Some(session_id) = &record.session_id {
             let link = ui.link(session_id.as_str());
             if let Some(open) = ShellTabOpen::from_navigation_response(&link, || {
                 ZeroGrepRoute::Session(session_id.as_str().to_owned())
@@ -769,31 +928,45 @@ fn show_completed_query_row(
                 action = Some(ZeroGrepViewAction::Open(open));
             }
         }
-        if let Some(model) = &query.model {
+        if let Some(route) = &record.route {
+            ui.monospace(route);
+        }
+        if let Some(model) = &record.model {
             ui.weak(model);
         }
         ui.weak(format!(
             "{} · {}",
-            format_duration_ms(query.duration_ms),
-            format_age_ms(captured_at_unix_ms.saturating_sub(query.finished_at_unix_ms)),
+            format_duration_ms(record.elapsed_ms),
+            format_age_ms(captured_at_unix_ms.saturating_sub(record.recency_unix_ms())),
         ));
-        if let Some(prompt) = query.prompt_tokens {
-            let cached = query.cached_tokens.unwrap_or(0);
-            let completion = query.completion_tokens.unwrap_or(0);
-            ui.weak(format!("tok {prompt} (cached {cached}) -> {completion}"));
+        if let Some(read) = record.repo_tokens_read
+            && read > 0
+        {
+            let hit = record
+                .cached_pct
+                .map_or_else(String::new, |pct| format!(" ({pct:.1}% cached)"));
+            let ratio = record
+                .compression_ratio
+                .map_or_else(String::new, |r| format!(" · {r:.1}×"));
+            ui.weak(format!("{} tok{hit}{ratio}", format_tokens(read as u64)));
+        }
+        if let Some(cost) = record.cost_usd
+            && cost > 0.0
+        {
+            ui.weak(format!("${cost:.4}"));
         }
     });
-    if !query.target_summary.is_empty() {
-        ui.weak(&query.target_summary);
+    if !record.target_summary.is_empty() {
+        ui.weak(&record.target_summary);
     }
-    if let Some(diagnostic) = &query.diagnostic {
+    if let Some(error_reason) = &record.error_reason {
         ui.colored_label(
-            if query.cancelled {
+            if record.phase == RequestPhase::Cancelled {
                 ui.visuals().warn_fg_color
             } else {
                 ui.visuals().error_fg_color
             },
-            diagnostic,
+            error_reason,
         );
     }
     action

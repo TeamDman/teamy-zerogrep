@@ -105,21 +105,21 @@ impl SavantResponse {
         Ok(made_progress)
     }
 
-    fn line(&mut self, line: &[u8], n: usize) -> Result<(bool, bool), SubqError> {
+    fn line(&mut self, line: &[u8], n: usize) -> Result<(bool, bool, bool), SubqError> {
         let Some(data) = line.strip_prefix(b"data:") else {
-            return Ok((false, false));
+            return Ok((false, false, false));
         };
         let data = data.trim_ascii();
         if data == b"[DONE]" {
-            return Ok((true, false));
+            return Ok((true, false, false));
         }
         if !data.is_empty() {
             let chunk = facet_json::from_slice(data)
                 .map_err(|error| SubqError::Parse(format!("invalid SSE event: {error}")))?;
             let made_progress = self.ingest(&chunk, n)?;
-            return Ok((false, made_progress));
+            return Ok((false, made_progress, true));
         }
-        Ok((false, false))
+        Ok((false, false, false))
     }
 
     #[expect(
@@ -129,10 +129,14 @@ impl SavantResponse {
     fn emit_stream_progress(
         &self,
         phase: &str,
+        phase_detail: Option<&str>,
         request: &SavantRequest,
         endpoint: &str,
         attempt: usize,
         est_input_tokens: usize,
+        sse_activity: bool,
+        chunks_delta: u64,
+        bytes_delta: u64,
         deadline_duration: Option<Duration>,
         wall_deadline: Option<WallInstant>,
     ) {
@@ -143,12 +147,17 @@ impl SavantResponse {
         let content_chars = self.choices.values().map(|r| r.content.len()).sum();
         emit_subq_progress(SubqProgressEvent {
             phase: phase.to_owned(),
+            route: Some("savant_ram".to_owned()),
+            phase_detail: phase_detail.map(str::to_owned),
             model: Some(self.model.clone()),
             endpoint: Some(endpoint.to_owned()),
             tag: request.tag.clone(),
             attempt,
             received_headers: true,
+            sse_activity,
             est_input_tokens,
+            chunks_delta,
+            bytes_delta,
             reasoning_chars,
             content_chars,
             ttft_s: self.ttft_s,
@@ -178,11 +187,15 @@ impl SavantResponse {
     ) -> Result<(), SubqError> {
         if !self.streamed {
             self.emit_stream_progress(
-                "receiving-response",
+                "waiting-first-token",
+                Some("awaiting HTTP completion body"),
                 request,
                 endpoint,
                 attempt,
                 est_input_tokens,
+                false,
+                0,
+                0,
                 deadline_duration,
                 None,
             );
@@ -190,6 +203,19 @@ impl SavantResponse {
             let data = facet_json::from_slice(&bytes)
                 .map_err(|error| SubqError::Parse(format!("invalid completion JSON: {error}")))?;
             self.ingest(&data, request.n)?;
+            self.emit_stream_progress(
+                "streaming",
+                Some("received HTTP completion body"),
+                request,
+                endpoint,
+                attempt,
+                est_input_tokens,
+                true,
+                1,
+                bytes.len() as u64,
+                deadline_duration,
+                None,
+            );
             return Ok(());
         }
         let mut deadline = deadline_duration
@@ -201,15 +227,21 @@ impl SavantResponse {
             .transpose()?;
         let mut wall_deadline = deadline_duration.and_then(|d| WallInstant::now().checked_add(d));
         self.emit_stream_progress(
-            "streaming",
+            "waiting-first-token",
+            Some("stream opened; waiting for first token"),
             request,
             endpoint,
             attempt,
             est_input_tokens,
+            false,
+            0,
+            0,
             deadline_duration,
             wall_deadline,
         );
         let mut last_emitted = WallInstant::now();
+        let mut pending_chunks: u64 = 0;
+        let mut pending_bytes: u64 = 0;
         let mut stream = response.bytes_stream();
         let mut buffer = Vec::new();
         let mut close_at = None;
@@ -245,21 +277,31 @@ impl SavantResponse {
                 }
                 break;
             };
+            let raw = bytes?;
+            let wire_activity = !raw.is_empty();
+            pending_bytes = pending_bytes.saturating_add(raw.len() as u64);
             let had_ttft = self.ttft_s.is_some();
             let mut batch_progress = false;
-            for part in bytes?.split_inclusive(|b| *b == b'\n') {
+            for part in raw.split_inclusive(|b| *b == b'\n') {
                 buffer.extend_from_slice(part);
                 if part.ends_with(b"\n") {
-                    let (done, made_progress) = self.line(&buffer, request.n)?;
+                    let (done, made_progress, saw_data_chunk) = self.line(&buffer, request.n)?;
+                    if saw_data_chunk {
+                        pending_chunks = pending_chunks.saturating_add(1);
+                    }
                     batch_progress |= made_progress;
                     if done {
                         self.saw_done = true;
                         self.emit_stream_progress(
                             "stream-done",
+                            Some("stream finished"),
                             request,
                             endpoint,
                             attempt,
                             est_input_tokens,
+                            true,
+                            pending_chunks,
+                            pending_bytes,
                             deadline_duration,
                             None,
                         );
@@ -283,13 +325,44 @@ impl SavantResponse {
             {
                 self.emit_stream_progress(
                     "streaming",
+                    Some("receiving streamed tokens"),
                     request,
                     endpoint,
                     attempt,
                     est_input_tokens,
+                    true,
+                    pending_chunks,
+                    pending_bytes,
                     deadline_duration,
                     wall_deadline,
                 );
+                pending_chunks = 0;
+                pending_bytes = 0;
+                last_emitted = WallInstant::now();
+            } else if wire_activity && last_emitted.elapsed() >= Duration::from_millis(500) {
+                let (phase, detail) = if self.ttft_s.is_some() {
+                    ("streaming", "SSE activity during stream")
+                } else {
+                    (
+                        "waiting-first-token",
+                        "SSE keepalive while waiting for first token",
+                    )
+                };
+                self.emit_stream_progress(
+                    phase,
+                    Some(detail),
+                    request,
+                    endpoint,
+                    attempt,
+                    est_input_tokens,
+                    true,
+                    pending_chunks,
+                    pending_bytes,
+                    deadline_duration,
+                    wall_deadline,
+                );
+                pending_chunks = 0;
+                pending_bytes = 0;
                 last_emitted = WallInstant::now();
             }
             if close_at.is_none()

@@ -23,6 +23,7 @@ use teamy_zerogrep::paths::APP_HOME_ENV_VAR;
 use teamy_zerogrep::paths::AppHome;
 use teamy_zerogrep::paths::CacheHome;
 use teamy_zerogrep::session::SessionStore;
+use teamy_zerogrep::subq::DEFAULT_FIRST_TOKEN_TIMEOUT_SECS;
 use teamy_zerogrep::subq::SubqError;
 use teamy_zerogrep::subq::SubqRuntime;
 use teamy_zerogrep::subq::assert_strict_schema;
@@ -252,9 +253,10 @@ async fn local_commands_search_all_roots_before_auth() -> eyre::Result<()> {
 }
 
 #[tokio::test]
-async fn brief_and_verify_enforce_a_three_minute_first_answer_deadline() -> eyre::Result<()> {
+async fn brief_and_verify_enforce_configured_first_answer_deadline() -> eyre::Result<()> {
     async fn expect_deadline(
         server: &MockServer,
+        expected_secs: u64,
         call: impl Future<Output = eyre::Result<OmniscientBrief>>,
     ) -> eyre::Result<()> {
         tokio::pin!(call);
@@ -267,7 +269,7 @@ async fn brief_and_verify_enforce_a_three_minute_first_answer_deadline() -> eyre
         // Keep the real clock for file and socket setup. Skip only the stalled response.
         time::pause();
         let started = time::Instant::now();
-        let result = time::timeout(Duration::from_secs(181), call).await;
+        let result = time::timeout(Duration::from_secs(expected_secs + 1), call).await;
         let elapsed = started.elapsed();
         time::resume();
         let error = result?.unwrap_err();
@@ -278,7 +280,10 @@ async fn brief_and_verify_enforce_a_three_minute_first_answer_deadline() -> eyre
             ),
             "{error:?}"
         );
-        assert!(elapsed >= Duration::from_secs(179), "{elapsed:?}");
+        assert!(
+            elapsed >= Duration::from_secs(expected_secs.saturating_sub(1)),
+            "{elapsed:?}"
+        );
         Ok(())
     }
 
@@ -286,9 +291,10 @@ async fn brief_and_verify_enforce_a_three_minute_first_answer_deadline() -> eyre
         .cancellable_scope(|c| async move {
             let closed = Arc::new(Notify::new());
             let stalled = || Reply::stream("").stall(&closed);
-            let server = MockServer::start(vec![stalled(), stalled()]).await?;
+            let server = MockServer::start(vec![stalled(), stalled(), stalled()]).await?;
             let temp = tempfile::tempdir()?;
             let dir = temp.path();
+            let default_secs = DEFAULT_FIRST_TOKEN_TIMEOUT_SECS;
             let rt = SubqRuntime::from_config(
                 &config(&server),
                 &CacheHome(dir.join("cache")),
@@ -301,16 +307,32 @@ async fn brief_and_verify_enforce_a_three_minute_first_answer_deadline() -> eyre
                 effort: EFFORT,
                 task: "fix lookup".into(),
             };
-            expect_deadline(&server, brief(request, &rt, &c)).await?;
+            expect_deadline(&server, default_secs, brief(request, &rt, &c)).await?;
             let request = VerifyRequest {
-                target,
+                target: target.clone(),
                 state_dir: None,
                 effort: EFFORT,
                 task: "review lookup".into(),
                 diff: "diff --git a/core.rs b/core.rs".into(),
             };
-            expect_deadline(&server, verify_change(request, &rt, &c)).await?;
-            assert_eq!(server.requests().len(), 2);
+            expect_deadline(&server, default_secs, verify_change(request, &rt, &c)).await?;
+
+            // Explicit config override adjusts the first-token deadline without changing defaults.
+            let mut custom_cfg = config(&server);
+            custom_cfg.values.first_token_timeout_secs = Some(120);
+            let custom_rt = SubqRuntime::from_config(
+                &custom_cfg,
+                &CacheHome(dir.join("cache")),
+                logged_in(&c).await?,
+            )?;
+            let request = BriefRequest {
+                target,
+                state_dir: None,
+                effort: EFFORT,
+                task: "fix lookup custom".into(),
+            };
+            expect_deadline(&server, 120, brief(request, &custom_rt, &c)).await?;
+            assert_eq!(server.requests().len(), 3);
             Ok(())
         })
         .await

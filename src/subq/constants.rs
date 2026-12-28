@@ -31,6 +31,11 @@ pub const NON_RETRYABLE_STATUS: &[u16] = &[400, 401, 403, 404, 422];
 pub const RETRY_BASE_S: f64 = 4.0;
 pub const RETRY_MAX_S: f64 = 90.0;
 pub const RETRY_MAX_ATTEMPTS: usize = 6;
+/// Default wait budget for Savant to emit its first token (or resume streaming) on Repo-RAM calls.
+/// Large 3M+ token prefills under parallel load routinely exceed 180s before first token.
+pub const DEFAULT_FIRST_TOKEN_TIMEOUT_SECS: u64 = 300;
+/// Environment variable overriding the Savant first-token / stream-stall timeout in seconds.
+pub const FIRST_TOKEN_TIMEOUT_ENV_VAR: &str = "TEAMY_ZEROGREP_FIRST_TOKEN_TIMEOUT_SECS";
 pub const CALIBRATION_SMALL_TOKENS: usize = 500;
 pub const CALIBRATION_LARGE_TOKENS: usize = 8_000;
 

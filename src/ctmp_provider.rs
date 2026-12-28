@@ -1,6 +1,13 @@
 //! CTMP v3 manifest export, tool provider, and chat model backend over Vox RPC.
 
+use crate::activity::ActivitySnapshot;
+use crate::activity::ActivitySource;
+use crate::activity::ActivityStore;
+use crate::activity::RequestActivityHandle;
+use crate::activity::RequestActivityStart;
+use crate::activity::RequestCompletionSummary;
 use crate::cli::Cli;
+use crate::cli::activity::ActivityArgs;
 use crate::cli::analysis_args;
 use crate::cli::archaeology::ArchaeologyArgs;
 use crate::cli::ask::AskArgs;
@@ -100,6 +107,7 @@ use crate::operations::run_session;
 use crate::operations::sweep;
 use crate::operations::verify_change;
 use crate::operations::warm;
+use crate::paths::ActivityHome;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::paths::CleanResult;
@@ -107,6 +115,7 @@ use crate::paths::clean_cache;
 use crate::session::SessionStore;
 use crate::subq::SNAP_MAX_CONTEXT_TOKENS;
 use crate::subq::SubqRuntime;
+use crate::subq::with_subq_progress_observer;
 use crate::verify::Adjudication;
 use crate::verify::GroundingStats;
 use crate::verify::LocalMatch;
@@ -366,6 +375,7 @@ fn registration() -> Result<Manifest> {
     }
 
     let read_contracts: &[(&[&str], &'static Shape)] = &[
+        (&["activity"], ActivitySnapshot::SHAPE),
         (&["doctor"], DoctorReport::SHAPE),
         (&["home", "show"], HomeShowReport::SHAPE),
         (&["cache", "show"], CacheShowReport::SHAPE),
@@ -700,6 +710,10 @@ async fn invoke_daemon_command(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Central dispatch table for local read-only CTMP commands"
+)]
 async fn invoke_local_command(
     path: &[&str],
     json: &str,
@@ -708,6 +722,19 @@ async fn invoke_local_command(
     events: &Sender<CtmpStreamEvent>,
 ) -> Result<()> {
     match path {
+        ["activity"] => {
+            let args: ActivityArgs = facet_json::from_str(json)?;
+            let snapshot = spawn_blocking(move || -> Result<ActivitySnapshot> {
+                let home = AppHome::resolve()?;
+                let store = ActivityStore::new(ActivityHome::for_app_home(&home));
+                if args.prune_stale {
+                    let _ = store.prune_stale_active();
+                }
+                Ok(store.read_snapshot())
+            })
+            .await??;
+            emit_value(events, &snapshot).await
+        }
         ["llm", "models"] => {
             let _args: EmptyArgs = facet_json::from_str(json)?;
             let (_home, _cache, config) = load_config_and_cache().await?;
@@ -798,6 +825,46 @@ async fn invoke_local_command(
     }
 }
 
+async fn run_ctmp_tracked<T, F, Fut>(
+    start: RequestActivityStart,
+    scope: &CancellationScope,
+    summarize: impl FnOnce(&T) -> RequestCompletionSummary,
+    run: F,
+) -> Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let store = spawn_blocking(|| {
+        AppHome::resolve()
+            .ok()
+            .map(|home| Arc::new(ActivityStore::new(ActivityHome::for_app_home(&home))))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(store) = store else {
+        return run().await;
+    };
+    let handle = RequestActivityHandle::start(store, start, None);
+    let sink = handle.progress_sink();
+    let outcome = with_subq_progress_observer(sink, run()).await;
+    match outcome {
+        Ok(report) => {
+            handle.finish_ok(summarize(&report));
+            Ok(report)
+        }
+        Err(error) => {
+            handle.finish_err(&error, scope.is_cancelled());
+            Err(error)
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Central dispatch table mapping brief-producing CTMP commands onto tracked operations"
+)]
 async fn invoke_brief_command(
     path: &[&str],
     json: &str,
@@ -816,7 +883,19 @@ async fn invoke_brief_command(
                 effort: args.effort.unwrap_or(ReasoningEffort::Low),
             };
             let (_config, runtime) = build_runtime(auth, args.login, false, scope).await?;
-            let report: CtmpOmniscientBrief = brief(request, &runtime, scope).await?.into();
+            let start = RequestActivityStart::for_target(
+                ActivitySource::Ctmp,
+                "surgical_brief",
+                &request.target,
+                Some(&request.task),
+                Some("savant_ram"),
+            );
+            let report: CtmpOmniscientBrief =
+                run_ctmp_tracked(start, scope, RequestCompletionSummary::from_brief, || {
+                    brief(request, &runtime, scope)
+                })
+                .await?
+                .into();
             emit_value(events, &report).await
         }
         ["verify"] => {
@@ -830,7 +909,19 @@ async fn invoke_brief_command(
                 effort: args.effort.unwrap_or(ReasoningEffort::Low),
             };
             let (_config, runtime) = build_runtime(auth, args.login, false, scope).await?;
-            let report: CtmpOmniscientBrief = verify_change(request, &runtime, scope).await?.into();
+            let start = RequestActivityStart::for_target(
+                ActivitySource::Ctmp,
+                "verify_change",
+                &request.target,
+                Some(&request.task),
+                Some("savant_ram"),
+            );
+            let report: CtmpOmniscientBrief =
+                run_ctmp_tracked(start, scope, RequestCompletionSummary::from_brief, || {
+                    verify_change(request, &runtime, scope)
+                })
+                .await?
+                .into();
             emit_value(events, &report).await
         }
         ["blast"] => {
@@ -843,7 +934,19 @@ async fn invoke_brief_command(
                 effort: args.effort.unwrap_or(ReasoningEffort::High),
             };
             let (_config, runtime) = build_runtime(auth, args.login, false, scope).await?;
-            let report: CtmpOmniscientBrief = blast(request, &runtime, scope).await?.into();
+            let start = RequestActivityStart::for_target(
+                ActivitySource::Ctmp,
+                "blast_radius",
+                &request.target,
+                Some(&request.diff_or_plan),
+                Some("savant_ram"),
+            );
+            let report: CtmpOmniscientBrief =
+                run_ctmp_tracked(start, scope, RequestCompletionSummary::from_brief, || {
+                    blast(request, &runtime, scope)
+                })
+                .await?
+                .into();
             emit_value(events, &report).await
         }
         ["invariants"] => {
@@ -856,7 +959,19 @@ async fn invoke_brief_command(
                 effort: args.effort.unwrap_or(ReasoningEffort::High),
             };
             let (_config, runtime) = build_runtime(auth, args.login, false, scope).await?;
-            let report: CtmpOmniscientBrief = invariants(request, &runtime, scope).await?.into();
+            let start = RequestActivityStart::for_target(
+                ActivitySource::Ctmp,
+                "check_invariants",
+                &request.target,
+                Some(&request.diff_or_plan),
+                Some("savant_ram"),
+            );
+            let report: CtmpOmniscientBrief =
+                run_ctmp_tracked(start, scope, RequestCompletionSummary::from_brief, || {
+                    invariants(request, &runtime, scope)
+                })
+                .await?
+                .into();
             emit_value(events, &report).await
         }
         ["archaeology"] => {
@@ -869,7 +984,19 @@ async fn invoke_brief_command(
                 effort: args.effort.unwrap_or(ReasoningEffort::High),
             };
             let (_config, runtime) = build_runtime(auth, args.login, false, scope).await?;
-            let report: CtmpOmniscientBrief = archaeology(request, &runtime, scope).await?.into();
+            let start = RequestActivityStart::for_target(
+                ActivitySource::Ctmp,
+                "git_archaeology",
+                &request.target,
+                Some(&request.question),
+                Some("savant_ram"),
+            );
+            let report: CtmpOmniscientBrief =
+                run_ctmp_tracked(start, scope, RequestCompletionSummary::from_brief, || {
+                    archaeology(request, &runtime, scope)
+                })
+                .await?
+                .into();
             emit_value(events, &report).await
         }
         ["ask"] => {
@@ -882,7 +1009,19 @@ async fn invoke_brief_command(
                 effort: args.effort.unwrap_or(ReasoningEffort::Low),
             };
             let (_config, runtime) = build_runtime(auth, args.login, false, scope).await?;
-            let report: CtmpAskReport = ask(request, &runtime, scope).await?.into();
+            let start = RequestActivityStart::for_target(
+                ActivitySource::Ctmp,
+                "smart_query",
+                &request.target,
+                Some(&request.task),
+                None,
+            );
+            let report: CtmpAskReport =
+                run_ctmp_tracked(start, scope, RequestCompletionSummary::from_ask, || {
+                    ask(request, &runtime, scope)
+                })
+                .await?
+                .into();
             emit_value(events, &report).await
         }
         _ => Err(eyre!(
@@ -891,6 +1030,10 @@ async fn invoke_brief_command(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Central dispatch table mapping SubQ CTMP commands onto tracked operations"
+)]
 async fn invoke_subq_command(
     path: &[&str],
     json: &str,
@@ -908,7 +1051,18 @@ async fn invoke_subq_command(
                 task: analysis_args::input("task", args.task, args.input)?,
             };
             let (_config, runtime) = build_runtime(auth, args.login, false, scope).await?;
-            let report = route(request, &runtime, scope).await?;
+            let start = RequestActivityStart::for_target(
+                ActivitySource::Ctmp,
+                "route",
+                &request.target,
+                Some(&request.task),
+                None,
+            );
+            let report =
+                run_ctmp_tracked(start, scope, RequestCompletionSummary::from_route, || {
+                    route(request, &runtime, scope)
+                })
+                .await?;
             emit_value(events, &report).await
         }
         ["locate"] => {
@@ -925,7 +1079,18 @@ async fn invoke_subq_command(
                 effort: args.effort.unwrap_or(ReasoningEffort::Low),
             };
             let (_config, runtime) = build_runtime(auth, args.login, false, scope).await?;
-            let report = locate(request, &runtime, scope).await?;
+            let start = RequestActivityStart::for_target(
+                ActivitySource::Ctmp,
+                "locate",
+                &request.target,
+                Some(&request.task),
+                Some("snap"),
+            );
+            let report =
+                run_ctmp_tracked(start, scope, RequestCompletionSummary::from_locate, || {
+                    locate(request, &runtime, scope)
+                })
+                .await?;
             emit_value(events, &report).await
         }
         ["sweep"] => {
@@ -940,7 +1105,18 @@ async fn invoke_subq_command(
                 effort: args.effort.unwrap_or(ReasoningEffort::Low),
             };
             let (_config, runtime) = build_runtime(auth, args.login, false, scope).await?;
-            let report = sweep(request, &runtime, scope).await?;
+            let start = RequestActivityStart::for_target(
+                ActivitySource::Ctmp,
+                "sweep",
+                &request.target,
+                Some(&request.rule),
+                Some("snap"),
+            );
+            let report =
+                run_ctmp_tracked(start, scope, RequestCompletionSummary::from_sweep, || {
+                    sweep(request, &runtime, scope)
+                })
+                .await?;
             emit_value(events, &report).await
         }
         ["warm"] => {
@@ -954,7 +1130,18 @@ async fn invoke_subq_command(
                 effort: args.effort.unwrap_or(ReasoningEffort::Low),
             };
             let (_config, runtime) = build_runtime(auth, args.login, false, scope).await?;
-            let report = warm(request, &runtime, scope).await?;
+            let start = RequestActivityStart::for_target(
+                ActivitySource::Ctmp,
+                "warm",
+                &request.target,
+                None,
+                Some("savant_ram"),
+            );
+            let report =
+                run_ctmp_tracked(start, scope, RequestCompletionSummary::from_warm, || {
+                    warm(request, &runtime, scope)
+                })
+                .await?;
             emit_value(events, &report).await
         }
         ["calibrate"] => {
@@ -968,7 +1155,20 @@ async fn invoke_subq_command(
                 persist: args.persist,
             };
             let (_config, runtime) = build_runtime(auth, args.login, false, scope).await?;
-            let report = calibrate(request, &runtime, scope).await?;
+            let start = RequestActivityStart::for_target(
+                ActivitySource::Ctmp,
+                "calibrate",
+                &request.target,
+                None,
+                Some("savant_ram"),
+            );
+            let report = run_ctmp_tracked(
+                start,
+                scope,
+                RequestCompletionSummary::from_calibrate,
+                || calibrate(request, &runtime, scope),
+            )
+            .await?;
             emit_value(events, &report).await
         }
         _ => Err(eyre!("unsupported SubQ operation for this CTMP provider")),
@@ -1111,6 +1311,7 @@ mod tests {
         assert_eq!(routes.chat_command_path, ["teamy-zerogrep", "llm", "chat"]);
 
         for read_path in [
+            "activity",
             "doctor",
             "home show",
             "cache show",

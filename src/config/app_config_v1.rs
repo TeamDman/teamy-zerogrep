@@ -11,6 +11,8 @@ pub struct AppConfigV1 {
     pub snap_model: String,
     pub max_context_tokens: u32,
     pub request_timeout_secs: u64,
+    #[facet(default)]
+    pub first_token_timeout_secs: Option<u64>,
     pub max_input_tpm: u64,
     pub credential: CredentialConfig,
 }
@@ -24,6 +26,7 @@ impl Default for AppConfigV1 {
             snap_model: crate::subq::SNAP_MODEL.into(),
             max_context_tokens: TokenBudget::default().get(),
             request_timeout_secs: 900,
+            first_token_timeout_secs: None,
             max_input_tpm: 4_200_000,
             credential: CredentialConfig::default(),
         }

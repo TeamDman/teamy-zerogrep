@@ -18,7 +18,10 @@ use crate::index::RepoView;
 use crate::packer::DEFAULT_MAX_DATA_FILE_BYTES;
 use crate::session::Ledger;
 use crate::subq::SubqError;
+use crate::subq::SubqProgressEvent;
 use crate::subq::SubqRuntime;
+use crate::subq::emit_subq_progress;
+use crate::subq::has_subq_progress_observer;
 use crate::verify::Citation;
 use crate::verify::GroundingVerifier;
 use std::cmp::Reverse;
@@ -292,6 +295,13 @@ pub async fn locate(
     let timer = CommandBudget::new("locate", Duration::from_secs(60));
     let (roots, ledger) =
         analysis_target::resolve(request.target, request.state_dir, runtime, c).await?;
+    if has_subq_progress_observer() {
+        emit_subq_progress(SubqProgressEvent::phase(
+            "preparing-snapshot",
+            Some("snap"),
+            Some("scanning repository outlines"),
+        ));
+    }
     let sweeper = SnapSweeper::new(&runtime.snap);
     let task = &request.task;
     let (view, mut ranking, snap) = nominate(roots.clone(), task, &sweeper, &ledger, c).await?;

@@ -1,3 +1,7 @@
+use crate::activity::ActivityStore;
+use crate::activity::RequestActivityHandle;
+use crate::activity::RequestActivityStart;
+use crate::activity::RequestCompletionSummary;
 use crate::config::AppConfig;
 use crate::config::CredentialProviderKind;
 use crate::credentials::AuthSessionStore;
@@ -11,10 +15,12 @@ use crate::operations::SessionReport;
 use crate::operations::SessionRequest;
 use crate::operations::auth_login_with_config;
 use crate::operations::run_session;
+use crate::paths::ActivityHome;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::session::SessionStore;
 use crate::subq::SubqRuntime;
+use crate::subq::with_subq_progress_observer;
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -82,4 +88,42 @@ pub(super) async fn runtime(
         auth_login_with_config(&config, &auth, cancellation).await?;
     }
     spawn_blocking(move || SubqRuntime::from_config(&config, &cache, auth)).await?
+}
+
+/// Execute a direct (non-daemon) CLI analysis operation under out-of-band live activity telemetry.
+pub(super) async fn run_tracked<T, F, Fut>(
+    start: RequestActivityStart,
+    cancellation: &CancellationScope,
+    summarize: impl FnOnce(&T) -> RequestCompletionSummary,
+    run: F,
+) -> eyre::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = eyre::Result<T>>,
+{
+    let store = spawn_blocking(|| {
+        AppHome::resolve()
+            .ok()
+            .map(|home| Arc::new(ActivityStore::new(ActivityHome::for_app_home(&home))))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(store) = store else {
+        return run().await;
+    };
+    let handle = RequestActivityHandle::start(store, start, None);
+    let sink = handle.progress_sink();
+    let outcome = with_subq_progress_observer(sink, run()).await;
+    match outcome {
+        Ok(report) => {
+            handle.finish_ok(summarize(&report));
+            Ok(report)
+        }
+        Err(error) => {
+            handle.finish_err(&error, cancellation.is_cancelled());
+            Err(error)
+        }
+    }
 }

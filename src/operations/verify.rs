@@ -10,7 +10,10 @@ use super::working_diff::working_diff;
 use crate::session::Message;
 use crate::subq::SavantRequest;
 use crate::subq::SubqError;
+use crate::subq::SubqProgressEvent;
 use crate::subq::SubqRuntime;
+use crate::subq::emit_subq_progress;
+use crate::subq::has_subq_progress_observer;
 use std::collections::BTreeSet;
 use std::time::Instant;
 use teamy_cancellation::CancellationScope;
@@ -84,8 +87,20 @@ pub async fn verify_change(
         return Ok(no_diff(task, &warnings));
     }
     let scope = c.clone();
+    if has_subq_progress_observer() {
+        emit_subq_progress(SubqProgressEvent::phase(
+            "preparing-snapshot",
+            Some("savant_ram"),
+            Some("building diff verify pack"),
+        ));
+    }
     let pack = spawn_blocking(move || VerifyPack::build(roots, &diff, warnings, &scope)).await??;
     let primitive = Primitive::Verify;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "configured first-token timeout seconds fit cleanly in f64"
+    )]
+    let first_token_deadline_s = runtime.first_token_timeout_secs as f64;
     let request = SavantRequest {
         messages: vec![
             Message {
@@ -101,7 +116,7 @@ pub async fn verify_change(
         tag: Some(primitive.name().into()),
         reasoning_effort: request.effort,
         stream: true,
-        deadline_s: Some(180.0),
+        deadline_s: Some(first_token_deadline_s),
         ..Default::default()
     };
     let result = runtime.savant.complete(request, Some(&ledger), c).await?;

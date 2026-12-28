@@ -1,6 +1,10 @@
 use super::McpState;
 use super::SessionRuntime;
 use super::ToolArguments;
+use crate::activity::ActivitySource;
+use crate::activity::RequestActivityHandle;
+use crate::activity::RequestActivityStart;
+use crate::activity::RequestCompletionSummary;
 use crate::daemon::DaemonAuthPolicy;
 use crate::daemon::DaemonOperation;
 use crate::daemon::DaemonReply;
@@ -21,9 +25,11 @@ use crate::operations::SweepRequest;
 use crate::operations::VerifyRequest;
 use crate::operations::WarmReport;
 use crate::operations::WarmRequest;
+use crate::subq::with_subq_progress_observer;
 use facet_value::Value;
 use std::fmt::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use teamy_cancellation::CancellationScope;
 
 fn effort(name: &str, requested: Option<&str>) -> eyre::Result<ReasoningEffort> {
@@ -138,36 +144,55 @@ async fn execute_local(
     cancellation: &CancellationScope,
 ) -> eyre::Result<DaemonReply> {
     let runtime = &state.runtime;
-    Ok(match operation {
-        DaemonOperation::Warm(request) => {
-            DaemonReply::Warm(operations::warm(request, runtime, cancellation).await?)
-        }
-        DaemonOperation::Ask(request) => DaemonReply::Ask(Box::new(
-            operations::ask(request, runtime, cancellation).await?,
-        )),
-        DaemonOperation::Locate(request) => {
-            DaemonReply::Locate(operations::locate(request, runtime, cancellation).await?)
-        }
-        DaemonOperation::Sweep(request) => {
-            DaemonReply::Sweep(operations::sweep(request, runtime, cancellation).await?)
-        }
-        DaemonOperation::Brief(request) => DaemonReply::Brief(Box::new(
-            operations::surgical_brief(request, runtime, cancellation).await?,
-        )),
-        DaemonOperation::Verify(request) => DaemonReply::Brief(Box::new(
-            operations::verify_change(request, runtime, cancellation).await?,
-        )),
-        DaemonOperation::Blast(request) => DaemonReply::Brief(Box::new(
-            operations::blast_radius(request, runtime, cancellation).await?,
-        )),
-        DaemonOperation::Invariants(request) => DaemonReply::Brief(Box::new(
-            operations::check_invariants(request, runtime, cancellation).await?,
-        )),
-        DaemonOperation::Archaeology(request) => DaemonReply::Brief(Box::new(
-            operations::git_archaeology(request, runtime, cancellation).await?,
-        )),
-        _ => return Err(eyre::eyre!("unknown analysis tool")),
+    let activity = RequestActivityHandle::start(
+        Arc::clone(&state.activity_store),
+        RequestActivityStart::for_daemon_operation(ActivitySource::Mcp, &operation),
+        None,
+    );
+    let sink = activity.progress_sink();
+    let outcome = with_subq_progress_observer(sink, async move {
+        Ok::<DaemonReply, eyre::Report>(match operation {
+            DaemonOperation::Warm(request) => {
+                DaemonReply::Warm(operations::warm(request, runtime, cancellation).await?)
+            }
+            DaemonOperation::Ask(request) => DaemonReply::Ask(Box::new(
+                operations::ask(request, runtime, cancellation).await?,
+            )),
+            DaemonOperation::Locate(request) => {
+                DaemonReply::Locate(operations::locate(request, runtime, cancellation).await?)
+            }
+            DaemonOperation::Sweep(request) => {
+                DaemonReply::Sweep(operations::sweep(request, runtime, cancellation).await?)
+            }
+            DaemonOperation::Brief(request) => DaemonReply::Brief(Box::new(
+                operations::surgical_brief(request, runtime, cancellation).await?,
+            )),
+            DaemonOperation::Verify(request) => DaemonReply::Brief(Box::new(
+                operations::verify_change(request, runtime, cancellation).await?,
+            )),
+            DaemonOperation::Blast(request) => DaemonReply::Brief(Box::new(
+                operations::blast_radius(request, runtime, cancellation).await?,
+            )),
+            DaemonOperation::Invariants(request) => DaemonReply::Brief(Box::new(
+                operations::check_invariants(request, runtime, cancellation).await?,
+            )),
+            DaemonOperation::Archaeology(request) => DaemonReply::Brief(Box::new(
+                operations::git_archaeology(request, runtime, cancellation).await?,
+            )),
+            _ => return Err(eyre::eyre!("unknown analysis tool")),
+        })
     })
+    .await;
+    match outcome {
+        Ok(reply) => {
+            activity.finish_ok(RequestCompletionSummary::from_daemon_reply(&reply));
+            Ok(reply)
+        }
+        Err(error) => {
+            activity.finish_err(&error, cancellation.is_cancelled());
+            Err(error)
+        }
+    }
 }
 
 // Each operation checks the shared login before accessing SubQ. In particular, ask

@@ -25,6 +25,7 @@ pub struct SubqRuntime {
     pub snap: Arc<SnapClient>,
     pub cache_home: CacheHome,
     pub max_context_tokens: TokenBudget,
+    pub first_token_timeout_secs: u64,
 }
 impl SubqRuntime {
     /// # Errors
@@ -37,6 +38,7 @@ impl SubqRuntime {
         let v = &config.values;
         AppConfig::validate_endpoint(&v.subq_base_url)?;
         let max_context_tokens = TokenBudget::new(v.max_context_tokens)?;
+        let first_token_timeout_secs = config.effective_first_token_timeout_secs()?;
         eyre::ensure!(
             v.max_input_tpm > 0 && v.request_timeout_secs > 0,
             "invalid SubQ limits"
@@ -82,6 +84,7 @@ impl SubqRuntime {
             snap,
             cache_home: cache_home.clone(),
             max_context_tokens,
+            first_token_timeout_secs,
         })
     }
 }

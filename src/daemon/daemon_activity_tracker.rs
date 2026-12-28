@@ -1,5 +1,7 @@
 use super::DaemonActiveQuery;
 use super::DaemonCompletedQuery;
+use crate::activity::RequestActivityRecord;
+use crate::activity::RequestPhase;
 use crate::credentials::AuthSessionStore;
 use crate::domain::SessionId;
 use crate::subq::SubqProgressEvent;
@@ -20,16 +22,22 @@ const MAX_RECENT_QUERIES: usize = 64;
 
 struct ActiveQueryRecord {
     id: u64,
+    request_id: Option<String>,
     operation: String,
     session_id: Option<SessionId>,
     target_summary: String,
+    route: Option<String>,
     endpoint: Option<String>,
     model: Option<String>,
     phase: String,
+    phase_detail: Option<String>,
     started_at_unix_ms: u64,
     started_at: Instant,
     last_progress_unix_ms: u64,
+    last_sse_activity_unix_ms: Option<u64>,
     est_input_tokens: usize,
+    chunks_received: u64,
+    bytes_received: u64,
     reasoning_chars: usize,
     content_chars: usize,
     ttft_ms: Option<u64>,
@@ -51,16 +59,22 @@ impl ActiveQueryRecord {
         });
         DaemonActiveQuery {
             id: self.id,
+            request_id: self.request_id.clone(),
             operation: self.operation.clone(),
             session_id: self.session_id.clone(),
             target_summary: self.target_summary.clone(),
+            route: self.route.clone(),
             endpoint: self.endpoint.clone(),
             model: self.model.clone(),
             phase: self.phase.clone(),
+            phase_detail: self.phase_detail.clone(),
             started_at_unix_ms: self.started_at_unix_ms,
             elapsed_ms,
             last_progress_unix_ms: self.last_progress_unix_ms,
+            last_sse_activity_unix_ms: self.last_sse_activity_unix_ms,
             est_input_tokens: self.est_input_tokens,
+            chunks_received: self.chunks_received,
+            bytes_received: self.bytes_received,
             reasoning_chars: self.reasoning_chars,
             content_chars: self.content_chars,
             ttft_ms: self.ttft_ms,
@@ -154,16 +168,22 @@ impl DaemonActivityTracker {
         let now_ms = AuthSessionStore::now_unix_ms();
         let record = ActiveQueryRecord {
             id,
+            request_id: None,
             operation: operation.into(),
             session_id,
             target_summary: target_summary.into(),
+            route: None,
             endpoint: None,
             model: None,
-            phase: "starting".to_owned(),
+            phase: "preparing-snapshot".to_owned(),
+            phase_detail: None,
             started_at_unix_ms: now_ms,
             started_at: Instant::now(),
             last_progress_unix_ms: now_ms,
+            last_sse_activity_unix_ms: None,
             est_input_tokens: 0,
+            chunks_received: 0,
+            bytes_received: 0,
             reasoning_chars: 0,
             content_chars: 0,
             ttft_ms: None,
@@ -184,6 +204,30 @@ impl DaemonActivityTracker {
         id
     }
 
+    /// Associate a cross-process telemetry `request_id` with active query `id`.
+    pub fn set_request_id(&self, id: u64, request_id: String) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(record) = inner.active.get_mut(&id) {
+            record.request_id = Some(request_id);
+        }
+    }
+
+    /// Update the heartbeat timestamp for active query `id` without changing its phase.
+    pub fn touch_heartbeat(&self, id: u64, now_ms: u64) {
+        let updated = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(record) = inner.active.get_mut(&id) {
+                record.last_progress_unix_ms = now_ms;
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.notify_change();
+        }
+    }
+
     /// Build a `SubqProgressSink` updating active query `id` from streaming SubQ events.
     #[must_use]
     pub fn progress_sink(self: &Arc<Self>, id: u64) -> SubqProgressSink {
@@ -200,6 +244,12 @@ impl DaemonActivityTracker {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(record) = inner.active.get_mut(&id) {
                 record.phase = event.phase;
+                if event.phase_detail.is_some() {
+                    record.phase_detail = event.phase_detail;
+                }
+                if event.route.is_some() {
+                    record.route = event.route;
+                }
                 if event.model.is_some() {
                     record.model = event.model;
                 }
@@ -212,8 +262,17 @@ impl DaemonActivityTracker {
                 if event.est_input_tokens > 0 {
                     record.est_input_tokens = event.est_input_tokens;
                 }
-                record.reasoning_chars = event.reasoning_chars;
-                record.content_chars = event.content_chars;
+                record.chunks_received = record.chunks_received.saturating_add(event.chunks_delta);
+                record.bytes_received = record.bytes_received.saturating_add(event.bytes_delta);
+                if event.sse_activity || event.chunks_delta > 0 || event.bytes_delta > 0 {
+                    record.last_sse_activity_unix_ms = Some(now_ms);
+                }
+                if event.reasoning_chars > 0 || record.phase == "streaming" {
+                    record.reasoning_chars = event.reasoning_chars;
+                }
+                if event.content_chars > 0 || record.phase == "streaming" {
+                    record.content_chars = event.content_chars;
+                }
                 #[expect(
                     clippy::cast_possible_truncation,
                     clippy::cast_sign_loss,
@@ -244,6 +303,47 @@ impl DaemonActivityTracker {
         }
     }
 
+    /// Move query `id` from active to recent history using a finalized [`RequestActivityRecord`].
+    pub fn finish_with_record(&self, id: u64, record: &RequestActivityRecord) {
+        let recorded = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(active) = inner.active.remove(&id) else {
+                return;
+            };
+            let entry = DaemonCompletedQuery {
+                id: active.id,
+                request_id: Some(record.request_id.clone()),
+                operation: active.operation,
+                session_id: active.session_id,
+                target_summary: active.target_summary,
+                route: record.route.clone().or(active.route),
+                model: record.model.clone().or(active.model),
+                started_at_unix_ms: active.started_at_unix_ms,
+                finished_at_unix_ms: record
+                    .finished_at_unix_ms
+                    .unwrap_or_else(AuthSessionStore::now_unix_ms),
+                duration_ms: record.elapsed_ms,
+                succeeded: record.phase == RequestPhase::Completed,
+                timed_out: record.phase == RequestPhase::TimedOut,
+                cancelled: record.phase == RequestPhase::Cancelled,
+                prompt_tokens: record.repo_tokens_read.or(active.prompt_tokens),
+                cached_tokens: record.cached_tokens.or(active.cached_tokens),
+                completion_tokens: record.completion_tokens.or(active.completion_tokens),
+                compressed_output_tokens: record.compressed_output_tokens,
+                cost_usd: record.cost_usd,
+                diagnostic: record.error_reason.clone(),
+            };
+            inner.recent.push_front(entry);
+            while inner.recent.len() > MAX_RECENT_QUERIES {
+                inner.recent.pop_back();
+            }
+            true
+        };
+        if recorded {
+            self.notify_change();
+        }
+    }
+
     /// Move query `id` from active to recent history with outcome and optional diagnostic text.
     pub fn finish(&self, id: u64, succeeded: bool, cancelled: bool, diagnostic: Option<String>) {
         let finished_ms = AuthSessionStore::now_unix_ms();
@@ -258,18 +358,23 @@ impl DaemonActivityTracker {
                     .unwrap_or(u64::MAX);
             let entry = DaemonCompletedQuery {
                 id: active.id,
+                request_id: active.request_id,
                 operation: active.operation,
                 session_id: active.session_id,
                 target_summary: active.target_summary,
+                route: active.route,
                 model: active.model,
                 started_at_unix_ms: active.started_at_unix_ms,
                 finished_at_unix_ms: finished_ms,
                 duration_ms,
                 succeeded,
+                timed_out: false,
                 cancelled,
                 prompt_tokens: active.prompt_tokens,
                 cached_tokens: active.cached_tokens,
                 completion_tokens: active.completion_tokens,
+                compressed_output_tokens: None,
+                cost_usd: None,
                 diagnostic,
             };
             inner.recent.push_front(entry);
@@ -334,12 +439,17 @@ mod tests {
         let sink = tracker.progress_sink(id);
         sink(SubqProgressEvent {
             phase: "streaming".to_owned(),
+            route: Some("savant_ram".to_owned()),
+            phase_detail: Some("receiving streamed tokens".to_owned()),
             model: Some("subq/savant-1.5".to_owned()),
             endpoint: Some("https://api.subq.ai/v1/chat/completions".to_owned()),
             tag: Some("brief".to_owned()),
             attempt: 1,
             received_headers: true,
+            sse_activity: true,
             est_input_tokens: 120_000,
+            chunks_delta: 4,
+            bytes_delta: 1024,
             reasoning_chars: 420,
             content_chars: 180,
             ttft_s: Some(1.25),
@@ -354,6 +464,8 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(recent.len(), 0);
         assert_eq!(active[0].phase, "streaming");
+        assert_eq!(active[0].chunks_received, 4);
+        assert_eq!(active[0].bytes_received, 1024);
         assert_eq!(active[0].reasoning_chars, 420);
         assert_eq!(active[0].content_chars, 180);
         assert_eq!(active[0].ttft_ms, Some(1250));

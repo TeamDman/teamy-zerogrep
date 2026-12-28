@@ -73,6 +73,32 @@ impl DaemonOperation {
         }
     }
 
+    /// Canonical tool name used in out-of-band live activity telemetry records.
+    #[must_use]
+    pub const fn activity_tool_name(&self) -> &'static str {
+        match self {
+            Self::Status => "daemon_status",
+            Self::Stop => "daemon_stop",
+            Self::ShowWindow { .. } => "daemon_show",
+            Self::Snapshot => "daemon_snapshot",
+            Self::AuthLogin => "auth_login",
+            Self::AuthStatus => "auth_status",
+            Self::AuthLogout => "auth_logout",
+            Self::Session { .. } => "session",
+            Self::Locate(_) => "locate",
+            Self::Sweep(_) => "sweep",
+            Self::Brief(_) => "surgical_brief",
+            Self::Verify(_) => "verify_change",
+            Self::Blast(_) => "blast_radius",
+            Self::Invariants(_) => "check_invariants",
+            Self::Archaeology(_) => "git_archaeology",
+            Self::Route(_) => "route",
+            Self::Ask(_) => "smart_query",
+            Self::Warm(_) => "warm",
+            Self::Calibrate(_) => "calibrate",
+        }
+    }
+
     /// Whether this operation should appear in the daemon's active/recent query tracker.
     #[must_use]
     pub const fn tracks_activity(&self) -> bool {

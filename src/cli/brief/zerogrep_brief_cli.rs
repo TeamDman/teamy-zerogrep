@@ -1,3 +1,6 @@
+use crate::activity::ActivitySource;
+use crate::activity::RequestActivityStart;
+use crate::activity::RequestCompletionSummary;
 use crate::cli::analysis_args;
 use crate::cli::analysis_args::AnalysisArgs;
 use crate::cli::auth_helper;
@@ -63,6 +66,18 @@ impl BriefArgs {
             return Ok(CliOutput::facet(*report));
         }
         let runtime = auth_helper::runtime(self.login, c).await?;
-        Ok(CliOutput::facet(brief(request, &runtime, c).await?))
+        let start = RequestActivityStart::for_target(
+            ActivitySource::Cli,
+            "surgical_brief",
+            &request.target,
+            Some(&request.task),
+            Some("savant_ram"),
+        );
+        let report =
+            auth_helper::run_tracked(start, c, RequestCompletionSummary::from_brief, || {
+                brief(request, &runtime, c)
+            })
+            .await?;
+        Ok(CliOutput::facet(report))
     }
 }

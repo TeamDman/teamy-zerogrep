@@ -1,6 +1,8 @@
 use super::DAEMON_PROTOCOL_VERSION;
+use super::DaemonActiveQuery;
 use super::DaemonActivityTracker;
 use super::DaemonAuthPolicy;
+use super::DaemonCompletedQuery;
 use super::DaemonLogEvent;
 use super::DaemonObservabilitySnapshot;
 use super::DaemonOperation;
@@ -12,6 +14,14 @@ use super::DaemonStatusReport;
 use super::DaemonUiHost;
 use super::DaemonWorkspaceRootRef;
 use super::DaemonWorkspaceSummary;
+use crate::activity::ActivitySnapshot;
+use crate::activity::ActivitySource;
+use crate::activity::ActivityStore;
+use crate::activity::MAX_RECENT_ACTIVITY_RECORDS;
+use crate::activity::ObservedActiveRequest;
+use crate::activity::ProcessLiveness;
+use crate::activity::RequestActivityRecord;
+use crate::activity::RequestPhase;
 use crate::build_version_info::BuildVersionInfo;
 use crate::config::AppConfig;
 use crate::config::CredentialProviderKind;
@@ -21,6 +31,7 @@ use crate::domain::SessionTarget;
 use crate::operations;
 use crate::operations::SessionRequest;
 use crate::packer::Calibration;
+use crate::paths::ActivityHome;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::session::SessionStatus;
@@ -116,6 +127,7 @@ pub struct DaemonState {
     pub(crate) endpoint: SyncRwLock<Option<String>>,
     pub(crate) in_flight: AtomicUsize,
     pub(crate) activity: Arc<DaemonActivityTracker>,
+    pub(crate) activity_store: Arc<ActivityStore>,
     ui_host: SyncRwLock<Option<Arc<dyn DaemonUiHost>>>,
     explicitly_logged_out: AtomicBool,
     sessions: RwLock<HashMap<SessionKey, Arc<Mutex<DaemonSessionEntry>>>>,
@@ -149,6 +161,7 @@ impl DaemonState {
     ) -> eyre::Result<Self> {
         let auth = Arc::new(AuthSessionStore::default());
         let runtime = Arc::new(SubqRuntime::from_config(config, &cache_home, auth)?);
+        let activity_store = Arc::new(ActivityStore::new(ActivityHome::for_app_home(&app_home)));
         Ok(Self {
             config: config.clone(),
             app_home,
@@ -160,6 +173,7 @@ impl DaemonState {
             endpoint: SyncRwLock::new(None),
             in_flight: AtomicUsize::new(0),
             activity: Arc::new(DaemonActivityTracker::new()),
+            activity_store,
             ui_host: SyncRwLock::new(None),
             explicitly_logged_out: AtomicBool::new(false),
             sessions: RwLock::default(),
@@ -186,6 +200,18 @@ impl DaemonState {
     #[must_use]
     pub fn activity(&self) -> &Arc<DaemonActivityTracker> {
         &self.activity
+    }
+
+    /// Access the cross-process disk-backed activity telemetry store.
+    #[must_use]
+    pub fn activity_store(&self) -> &Arc<ActivityStore> {
+        &self.activity_store
+    }
+
+    /// Remove stale active telemetry records whose owning OS processes have exited.
+    #[must_use]
+    pub fn prune_stale_activity(&self) -> usize {
+        self.activity_store.prune_stale_active()
     }
 
     /// Access the daemon's shared in-memory credential store.
@@ -240,10 +266,18 @@ impl DaemonState {
     pub fn observability_snapshot_sync(&self) -> DaemonObservabilitySnapshot {
         let now_ms = AuthSessionStore::now_unix_ms();
         let (active_queries, recent_queries) = self.activity.snapshot();
+        let live_activity = merge_live_activity(
+            self.activity_store.read_snapshot(),
+            &active_queries,
+            &recent_queries,
+            now_ms,
+        );
 
         let mut active_by_session: HashMap<SessionId, usize> = HashMap::new();
-        for query in &active_queries {
-            if let Some(session_id) = &query.session_id {
+        for entry in &live_activity.active {
+            if entry.liveness == ProcessLiveness::Alive
+                && let Some(session_id) = &entry.record.session_id
+            {
                 *active_by_session.entry(session_id.clone()).or_insert(0) += 1;
             }
         }
@@ -389,12 +423,14 @@ impl DaemonState {
             snap_model: self.config.values.snap_model.clone(),
             max_context_tokens: u64::from(self.runtime.max_context_tokens.get()),
             max_input_tpm: self.config.values.max_input_tpm,
+            first_token_timeout_secs: self.runtime.first_token_timeout_secs,
             calibration_multiplier: calibration.multiplier,
             calibration_source: calibration.source,
             window_visible,
             tray_active,
             active_queries,
             recent_queries,
+            live_activity,
             sessions,
             workspaces,
         }
@@ -816,4 +852,192 @@ impl DaemonState {
             }
         }
     }
+}
+
+fn merge_live_activity(
+    mut disk: ActivitySnapshot,
+    active_queries: &[DaemonActiveQuery],
+    recent_queries: &[DaemonCompletedQuery],
+    now_ms: u64,
+) -> ActivitySnapshot {
+    let current_pid = std::process::id();
+
+    for query in active_queries {
+        merge_daemon_active(&mut disk.active, query, current_pid, now_ms);
+    }
+    for query in recent_queries {
+        merge_daemon_completed(&mut disk.recent, query, current_pid);
+    }
+
+    disk.captured_at_unix_ms = now_ms;
+    disk.active.sort_by(|left, right| {
+        left.liveness
+            .is_stale()
+            .cmp(&right.liveness.is_stale())
+            .then_with(|| {
+                right
+                    .record
+                    .started_at_unix_ms
+                    .cmp(&left.record.started_at_unix_ms)
+            })
+            .then_with(|| left.record.request_id.cmp(&right.record.request_id))
+    });
+    disk.recent.sort_by(|left, right| {
+        right
+            .recency_unix_ms()
+            .cmp(&left.recency_unix_ms())
+            .then_with(|| right.started_at_unix_ms.cmp(&left.started_at_unix_ms))
+            .then_with(|| right.request_id.cmp(&left.request_id))
+    });
+    disk.recent.truncate(MAX_RECENT_ACTIVITY_RECORDS);
+    disk
+}
+
+fn merge_daemon_active(
+    active: &mut Vec<ObservedActiveRequest>,
+    query: &DaemonActiveQuery,
+    current_pid: u32,
+    now_ms: u64,
+) {
+    let matched = active.iter_mut().find(|entry| {
+        query
+            .request_id
+            .as_deref()
+            .is_some_and(|id| entry.record.request_id == id)
+            || (entry.record.daemon_query_id == Some(query.id) && entry.record.pid == current_pid)
+    });
+    if let Some(entry) = matched {
+        entry.cancellable_in_daemon = true;
+        entry.liveness = ProcessLiveness::Alive;
+        entry.record.daemon_query_id = Some(query.id);
+        entry.record.cancelling = query.cancelling;
+        entry.record.elapsed_ms = entry.record.elapsed_ms.max(query.elapsed_ms);
+        entry.live_elapsed_ms = entry.live_elapsed_ms.max(query.elapsed_ms);
+        entry.record.chunks_received = entry.record.chunks_received.max(query.chunks_received);
+        entry.record.bytes_received = entry.record.bytes_received.max(query.bytes_received);
+        entry.record.reasoning_chars = entry.record.reasoning_chars.max(query.reasoning_chars);
+        entry.record.content_chars = entry.record.content_chars.max(query.content_chars);
+        if query.ttft_ms.is_some() {
+            entry.record.ttft_ms = query.ttft_ms;
+        }
+        if query.stall_remaining_ms.is_some() {
+            entry.record.stall_remaining_ms = query.stall_remaining_ms;
+        }
+        if let Some(sse_ms) = query.last_sse_activity_unix_ms {
+            let latest = entry
+                .record
+                .last_sse_activity_unix_ms
+                .map_or(sse_ms, |prev| prev.max(sse_ms));
+            entry.record.last_sse_activity_unix_ms = Some(latest);
+            entry.last_sse_age_ms = Some(now_ms.saturating_sub(latest));
+        }
+        let latest_hb = entry
+            .record
+            .last_heartbeat_unix_ms
+            .max(query.last_progress_unix_ms);
+        entry.record.last_heartbeat_unix_ms = latest_hb;
+        entry.heartbeat_age_ms = now_ms.saturating_sub(latest_hb);
+    } else {
+        let mut record = RequestActivityRecord::new_active(
+            query
+                .request_id
+                .clone()
+                .unwrap_or_else(|| format!("daemon-{}", query.id)),
+            ActivitySource::Daemon,
+            query.operation.clone(),
+            query.session_id.clone(),
+            query.target_summary.clone(),
+            query.started_at_unix_ms,
+        );
+        record.daemon_query_id = Some(query.id);
+        record.pid = current_pid;
+        record.route.clone_from(&query.route);
+        record.model.clone_from(&query.model);
+        record.endpoint.clone_from(&query.endpoint);
+        record.phase = RequestPhase::from_subq_phase(&query.phase);
+        record.phase_detail.clone_from(&query.phase_detail);
+        record.attempt = query.attempt;
+        record.elapsed_ms = query.elapsed_ms;
+        record.last_heartbeat_unix_ms = query.last_progress_unix_ms;
+        record.last_sse_activity_unix_ms = query.last_sse_activity_unix_ms;
+        record.est_input_tokens = query.est_input_tokens;
+        record.chunks_received = query.chunks_received;
+        record.bytes_received = query.bytes_received;
+        record.reasoning_chars = query.reasoning_chars;
+        record.content_chars = query.content_chars;
+        record.ttft_ms = query.ttft_ms;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped nonnegative stall deadline seconds converted to milliseconds"
+        )]
+        if let Some(deadline_s) = query.stall_deadline_s
+            && deadline_s > 0.0
+        {
+            let ms = (deadline_s.max(0.0) * 1000.0).round() as u64;
+            record.stall_deadline_ms = Some(ms);
+            if record.ttft_ms.is_none() {
+                record.first_token_timeout_ms = Some(ms);
+            }
+        }
+        record.stall_remaining_ms = query.stall_remaining_ms;
+        record.cancelling = query.cancelling;
+
+        let mut observed = ObservedActiveRequest::observe(record, now_ms, |_, _| true);
+        observed.cancellable_in_daemon = true;
+        active.push(observed);
+    }
+}
+
+fn merge_daemon_completed(
+    recent: &mut Vec<RequestActivityRecord>,
+    query: &DaemonCompletedQuery,
+    current_pid: u32,
+) {
+    let already_present = recent.iter().any(|record| {
+        query
+            .request_id
+            .as_deref()
+            .is_some_and(|id| record.request_id == id)
+            || (record.daemon_query_id == Some(query.id)
+                && record.started_at_unix_ms == query.started_at_unix_ms)
+    });
+    if already_present {
+        return;
+    }
+    let mut record = RequestActivityRecord::new_active(
+        query
+            .request_id
+            .clone()
+            .unwrap_or_else(|| format!("daemon-{}", query.id)),
+        ActivitySource::Daemon,
+        query.operation.clone(),
+        query.session_id.clone(),
+        query.target_summary.clone(),
+        query.started_at_unix_ms,
+    );
+    record.daemon_query_id = Some(query.id);
+    record.pid = current_pid;
+    record.route.clone_from(&query.route);
+    record.model.clone_from(&query.model);
+    record.phase = if query.succeeded {
+        RequestPhase::Completed
+    } else if query.timed_out {
+        RequestPhase::TimedOut
+    } else if query.cancelled {
+        RequestPhase::Cancelled
+    } else {
+        RequestPhase::Failed
+    };
+    record.finished_at_unix_ms = Some(query.finished_at_unix_ms);
+    record.last_heartbeat_unix_ms = query.finished_at_unix_ms;
+    record.elapsed_ms = query.duration_ms;
+    record.repo_tokens_read = query.prompt_tokens;
+    record.cached_tokens = query.cached_tokens;
+    record.completion_tokens = query.completion_tokens;
+    record.compressed_output_tokens = query.compressed_output_tokens;
+    record.cost_usd = query.cost_usd;
+    record.error_reason.clone_from(&query.diagnostic);
+    record.recompute_ratios();
+    recent.push(record);
 }

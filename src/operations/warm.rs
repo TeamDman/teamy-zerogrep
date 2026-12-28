@@ -6,9 +6,12 @@ use crate::domain::CommandBudget;
 use crate::session::SessionStore;
 use crate::subq::SavantRequest;
 use crate::subq::SubqError;
+use crate::subq::SubqProgressEvent;
 use crate::subq::SubqRuntime;
 use crate::subq::ack_format;
 use crate::subq::constants::MIN_MAX_TOKENS;
+use crate::subq::emit_subq_progress;
+use crate::subq::has_subq_progress_observer;
 use facet_value::Value;
 use std::time::Duration;
 use teamy_cancellation::CancellationScope;
@@ -36,6 +39,13 @@ pub async fn warm(
     let state_dir = request.state_dir;
     let effort = request.effort;
     let target = request.target;
+    if has_subq_progress_observer() {
+        emit_subq_progress(SubqProgressEvent::phase(
+            "preparing-snapshot",
+            Some("savant_ram"),
+            Some("hashing snapshot & delta"),
+        ));
+    }
     let (store, session, ledger) = spawn_blocking(move || -> eyre::Result<_> {
         let store = SessionStore::new(&cache, state_dir.as_deref())?;
         let session = store.resolve_current(target, max_tokens, &scope)?;

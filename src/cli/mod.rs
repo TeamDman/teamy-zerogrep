@@ -1,3 +1,4 @@
+pub mod activity;
 pub(crate) mod analysis_args;
 pub mod archaeology;
 pub mod ask;
@@ -49,6 +50,8 @@ use tokio::task::spawn_blocking;
 /// Environment variables:
 /// - `TEAMY_ZEROGREP_HOME_DIR` overrides the resolved application home directory.
 /// - `TEAMY_ZEROGREP_CACHE_DIR` overrides the resolved cache directory.
+/// - `TEAMY_ZEROGREP_ACTIVITY_DIR` overrides the out-of-band live activity telemetry directory.
+/// - `TEAMY_ZEROGREP_FIRST_TOKEN_TIMEOUT_SECS` overrides the Savant first-token / stream-stall timeout in seconds (default 300).
 /// - `SUBQ_API_KEY` supplies a SubQ API key when using the environment credential provider.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct Cli {
@@ -84,9 +87,11 @@ impl Cli {
         self.serves_mcp()
             || matches!(
                 self.command,
-                None | Some(Command::Daemon(DaemonArgs {
-                    command: DaemonCommand::Serve(_)
-                }))
+                None | Some(
+                    Command::Daemon(DaemonArgs {
+                        command: DaemonCommand::Serve(_)
+                    }) | Command::Activity(activity::ActivityArgs { watch: true, .. })
+                )
             )
     }
 
@@ -161,6 +166,8 @@ pub enum Command {
     Mcp(mcp::McpArgs),
     /// Manage the local resident daemon holding credentials and warm sessions.
     Daemon(daemon::DaemonArgs),
+    /// Inspect live in-flight and recent ZeroGrep requests across MCP, CLI, and daemon processes.
+    Activity(activity::ActivityArgs),
     /// Configure SubQ offline.
     Config(config::ConfigArgs),
     /// Manage process-local or daemon-held credentials.
@@ -197,6 +204,7 @@ impl Command {
             Self::Session(a) => a.invoke(routing, cancellation).await,
             Self::Mcp(a) => a.invoke(routing, cancellation).await,
             Self::Daemon(a) => a.invoke(cancellation).await,
+            Self::Activity(a) => a.invoke(cancellation).await,
             Command::Config(args) => args.invoke(&AppHome::resolve()?, cancellation),
             Command::Auth(args) => {
                 args.invoke(&AppHome::resolve()?, routing, cancellation)

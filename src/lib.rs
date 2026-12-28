@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod build_version_info;
 mod child_process;
 pub mod cli;

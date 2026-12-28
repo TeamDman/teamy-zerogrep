@@ -93,13 +93,18 @@ impl SnapClient {
         http::wait_for_cooldown(&self.cooldown_until).await;
         if has_subq_progress_observer() {
             emit_subq_progress(SubqProgressEvent {
-                phase: "snap-query".to_owned(),
+                phase: "sending-request".to_owned(),
+                route: Some("snap".to_owned()),
+                phase_detail: Some("sending Snap batch".to_owned()),
                 model: Some(self.model.clone()),
                 endpoint: Some(self.url.clone()),
                 tag: Some("snap".to_owned()),
                 attempt: attempts,
                 received_headers: false,
+                sse_activity: false,
                 est_input_tokens: 0,
+                chunks_delta: 0,
+                bytes_delta: 0,
                 reasoning_chars: 0,
                 content_chars: 0,
                 ttft_s: None,
@@ -119,7 +124,55 @@ impl SnapClient {
             &self.cooldown_until,
         )
         .await?;
+        if has_subq_progress_observer() {
+            emit_subq_progress(SubqProgressEvent {
+                phase: "waiting-first-token".to_owned(),
+                route: Some("snap".to_owned()),
+                phase_detail: Some("receiving Snap batch".to_owned()),
+                model: Some(self.model.clone()),
+                endpoint: Some(self.url.clone()),
+                tag: Some("snap".to_owned()),
+                attempt: attempts,
+                received_headers: true,
+                sse_activity: false,
+                est_input_tokens: 0,
+                chunks_delta: 0,
+                bytes_delta: 0,
+                reasoning_chars: 0,
+                content_chars: 0,
+                ttft_s: None,
+                deadline_s: None,
+                deadline_at: None,
+                prompt_tokens: None,
+                cached_tokens: None,
+                completion_tokens: None,
+            });
+        }
         let bytes = response.bytes().await?;
+        if has_subq_progress_observer() {
+            emit_subq_progress(SubqProgressEvent {
+                phase: "streaming".to_owned(),
+                route: Some("snap".to_owned()),
+                phase_detail: Some("received Snap batch".to_owned()),
+                model: Some(self.model.clone()),
+                endpoint: Some(self.url.clone()),
+                tag: Some("snap".to_owned()),
+                attempt: attempts,
+                received_headers: true,
+                sse_activity: true,
+                est_input_tokens: 0,
+                chunks_delta: 1,
+                bytes_delta: bytes.len() as u64,
+                reasoning_chars: 0,
+                content_chars: 0,
+                ttft_s: None,
+                deadline_s: None,
+                deadline_at: None,
+                prompt_tokens: None,
+                cached_tokens: None,
+                completion_tokens: None,
+            });
+        }
         facet_json::from_slice(&bytes)
             .map_err(|error| SubqError::Parse(format!("invalid Snap response JSON: {error}")))
     }

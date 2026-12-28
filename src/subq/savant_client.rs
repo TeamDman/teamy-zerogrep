@@ -107,6 +107,7 @@ impl SavantClient {
     fn emit_send_phase(
         &self,
         phase: &str,
+        phase_detail: &str,
         url: &str,
         tag: Option<&str>,
         attempts: usize,
@@ -119,12 +120,17 @@ impl SavantClient {
         }
         emit_subq_progress(SubqProgressEvent {
             phase: phase.to_owned(),
+            route: Some("savant_ram".to_owned()),
+            phase_detail: Some(phase_detail.to_owned()),
             model: Some(self.config.model.clone()),
             endpoint: Some(url.to_owned()),
             tag: tag.map(str::to_owned),
             attempt: attempts,
             received_headers: false,
+            sse_activity: false,
             est_input_tokens: estimate,
+            chunks_delta: 0,
+            bytes_delta: 0,
             reasoning_chars: 0,
             content_chars: 0,
             ttft_s: None,
@@ -149,12 +155,17 @@ impl SavantClient {
         }
         emit_subq_progress(SubqProgressEvent {
             phase: "completed-http".to_owned(),
+            route: Some("savant_ram".to_owned()),
+            phase_detail: Some("HTTP completion finished".to_owned()),
             model: Some(finished.model.clone()),
             endpoint: Some(url),
             tag,
             attempt: attempts,
             received_headers: true,
+            sse_activity: false,
             est_input_tokens: estimate,
+            chunks_delta: 0,
+            bytes_delta: 0,
             reasoning_chars: finished.results.iter().map(|r| r.reasoning_chars).sum(),
             content_chars: finished.results.iter().map(|r| r.content.len()).sum(),
             ttft_s: finished.ttft_s,
@@ -179,7 +190,8 @@ impl SavantClient {
             self.config.base_url.trim_end_matches('/')
         );
         self.emit_send_phase(
-            "waiting-gate",
+            "preparing-snapshot",
+            "waiting for big-call gate",
             &url,
             request.tag.as_deref(),
             attempts,
@@ -189,7 +201,8 @@ impl SavantClient {
         );
         let _guard = self.gate.acquire(estimate, c).await?;
         self.emit_send_phase(
-            "waiting-slot",
+            "preparing-snapshot",
+            "waiting for concurrency slot",
             &url,
             request.tag.as_deref(),
             attempts,
@@ -219,7 +232,8 @@ impl SavantClient {
             })
             .transpose()?;
         self.emit_send_phase(
-            "posting",
+            "sending-request",
+            "connecting & uploading request",
             &url,
             request.tag.as_deref(),
             attempts,

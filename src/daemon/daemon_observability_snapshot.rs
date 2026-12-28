@@ -2,6 +2,7 @@ use super::DaemonActiveQuery;
 use super::DaemonCompletedQuery;
 use super::DaemonSessionOverview;
 use super::DaemonWorkspaceSummary;
+use crate::activity::ActivitySnapshot;
 use crate::build_version_info::BuildVersionInfo;
 use crate::config::CredentialProviderKind;
 use facet::Facet;
@@ -28,12 +29,14 @@ pub struct DaemonObservabilitySnapshot {
     pub snap_model: String,
     pub max_context_tokens: u64,
     pub max_input_tpm: u64,
+    pub first_token_timeout_secs: u64,
     pub calibration_multiplier: f64,
     pub calibration_source: String,
     pub window_visible: bool,
     pub tray_active: bool,
     pub active_queries: Vec<DaemonActiveQuery>,
     pub recent_queries: Vec<DaemonCompletedQuery>,
+    pub live_activity: ActivitySnapshot,
     pub sessions: Vec<DaemonSessionOverview>,
     pub workspaces: Vec<DaemonWorkspaceSummary>,
 }

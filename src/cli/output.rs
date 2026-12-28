@@ -42,6 +42,14 @@ struct FacetCliOutput<T> {
     value: T,
 }
 
+type TextRenderer<T> = Box<dyn Fn(&T, &mut dyn Write) -> eyre::Result<()>>;
+
+struct CustomTextCliOutput<T> {
+    value: T,
+    force_json: bool,
+    render_text: TextRenderer<T>,
+}
+
 impl CliOutput {
     /// Silent completion for commands such as MCP that already own the output stream.
     /// Emitting this value neither writes nor flushes, regardless of format.
@@ -56,6 +64,21 @@ impl CliOutput {
         T: Facet<'static> + 'static,
     {
         Self(Some(Box::new(FacetCliOutput { value })))
+    }
+
+    /// Render a typed Facet value with a concise custom human text renderer while preserving
+    /// structured JSON and CSV serialization.
+    #[must_use]
+    pub fn facet_with_text<T, F>(value: T, force_json: bool, render_text: F) -> Self
+    where
+        T: Facet<'static> + 'static,
+        F: Fn(&T, &mut dyn Write) -> eyre::Result<()> + 'static,
+    {
+        Self(Some(Box::new(CustomTextCliOutput {
+            value,
+            force_json,
+            render_text: Box::new(render_text),
+        })))
     }
 
     /// Render into the caller's writer, using its terminal status for automatic
@@ -117,6 +140,49 @@ where
                 });
                 writeln!(writer, "{rendered}").wrap_err("failed to write command output")
             }
+            OutputFormat::Json => {
+                let options = SerializeOptions::new().pretty();
+                facet_json::to_writer_std_with_options(&mut *writer, &self.value, &options)
+                    .wrap_err("failed to serialize command output as JSON")?;
+                writer
+                    .write_all(b"\n")
+                    .wrap_err("failed to terminate command output")
+            }
+            OutputFormat::Csv => {
+                let rendered = facet_csv::to_string(&self.value)
+                    .wrap_err("failed to serialize command output as CSV")?;
+                writer
+                    .write_all(rendered.as_bytes())
+                    .wrap_err("failed to write command output")?;
+                if !rendered.ends_with('\n') {
+                    writer
+                        .write_all(b"\n")
+                        .wrap_err("failed to terminate command output")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl<T> CliOutputValue for CustomTextCliOutput<T>
+where
+    T: Facet<'static> + 'static,
+{
+    fn write_to(
+        &self,
+        format: OutputFormat,
+        _output_is_terminal: bool,
+        writer: &mut dyn Write,
+        _cancellation: &CancellationScope,
+    ) -> eyre::Result<()> {
+        let effective = if self.force_json {
+            OutputFormat::Json
+        } else {
+            format
+        };
+        match effective {
+            OutputFormat::Text => (self.render_text)(&self.value, writer),
             OutputFormat::Json => {
                 let options = SerializeOptions::new().pretty();
                 facet_json::to_writer_std_with_options(&mut *writer, &self.value, &options)
