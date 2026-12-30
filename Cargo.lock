@@ -718,6 +718,7 @@ dependencies = [
 [[package]]
 name = "cloud_terrastodon_ctmp"
 version = "0.38.0"
+source = "git+https://github.com/AAFC-Cloud/Cloud-Terrastodon.git?rev=d27f6b802096ef8e3d6db1f45910889d3190216e#d27f6b802096ef8e3d6db1f45910889d3190216e"
 dependencies = [
  "cloud_terrastodon_registry",
  "eyre",
@@ -736,6 +737,7 @@ dependencies = [
 [[package]]
 name = "cloud_terrastodon_ctmp_vox"
 version = "0.38.0"
+source = "git+https://github.com/AAFC-Cloud/Cloud-Terrastodon.git?rev=d27f6b802096ef8e3d6db1f45910889d3190216e#d27f6b802096ef8e3d6db1f45910889d3190216e"
 dependencies = [
  "cloud_terrastodon_ctmp",
  "eyre",
@@ -751,6 +753,7 @@ dependencies = [
 [[package]]
 name = "cloud_terrastodon_registry"
 version = "0.38.0"
+source = "git+https://github.com/AAFC-Cloud/Cloud-Terrastodon.git?rev=d27f6b802096ef8e3d6db1f45910889d3190216e#d27f6b802096ef8e3d6db1f45910889d3190216e"
 dependencies = [
  "arbitrary",
  "eyre",
@@ -764,6 +767,7 @@ dependencies = [
 [[package]]
 name = "cloud_terrastodon_ui_shell"
 version = "0.38.0"
+source = "git+https://github.com/AAFC-Cloud/Cloud-Terrastodon.git?rev=d27f6b802096ef8e3d6db1f45910889d3190216e#d27f6b802096ef8e3d6db1f45910889d3190216e"
 dependencies = [
  "eframe",
  "egui_extras",
